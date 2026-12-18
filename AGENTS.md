@@ -10,14 +10,15 @@ this file only records repo-specific traps and exact commands.
 ```bash
 cargo fmt --check        # rustfmt (edition 2021)
 cargo check
-cargo test               # 56 unit tests (in-module) + tests/smoke.rs (2, via CARGO_BIN_EXE_prloom)
+cargo test               # in-module unit tests + tests/smoke.rs (2, via CARGO_BIN_EXE_prloom)
 cargo test <name-substr> # single test, e.g. cargo test settling_blocks
 cargo clippy --all-targets   # must stay warning-free; `cargo clippy --fix` is safe to run
 cargo build --release    # target/release/prloom.exe; --cwd <repo> overrides tracked repo
 ```
 
-No CI, no lint config beyond rustfmt/clippy defaults. Rust 1.100+
-toolchain on Windows; `tempfile = "3"` (0.3 does not compile here).
+No CI, no lint config beyond rustfmt/clippy defaults. `Cargo.toml`:
+edition 2021, `rust-version = "1.82"` (dev toolchain 1.100.1 on
+Windows); `tempfile = "3"` (0.3 does not compile here).
 
 ## Architecture (non-obvious wiring)
 
@@ -30,6 +31,20 @@ toolchain on Windows; `tempfile = "3"` (0.3 does not compile here).
 - `app.rs` — event loop orchestrating refresh → decide → queue →
   revalidate → worker. Async tasks report via channels; never block
   the draw loop on IO.
+- **Auto-resolve toggle** (`Settings.auto_resolve_enabled`, persisted,
+  default ON; Dashboard `A` — uppercase avoids Logs' `a` and the
+  filter letters — or Settings row 0): plumbed via `DecideCtx` to
+  all three `decide()` sites in `app.rs` (refresh, revalidation,
+  manual). The gate sits in `decide()`'s Auto branch *after*
+  settlement/episode transitions, so OFF still progresses
+  bookkeeping, manual `r` is unaffected, running workers drain, and
+  queued auto workers drop at the revalidation `decide()` (not
+  counted). Don't gate only at enqueue/refresh (in-flight
+  revalidations would slip through) or purge the queue directly
+  bypassing `decide()`; toggling must not reset budgets or
+  `suppress_signature`. Settings rows are coupled across
+  `draw_settings` rows, the `adjust_setting` match, and the
+  `.min(4)` selection clamp in `app.rs` — change all three together.
 - `github/client.rs` — all GitHub access via `gh` only (no own auth).
 - `worker/executor.rs` — worktree → `opencode run` → fallback
   commit/push → remote-SHA verdict → outcome event.
@@ -85,6 +100,12 @@ toolchain on Windows; `tempfile = "3"` (0.3 does not compile here).
 - Runtime state: `%LOCALAPPDATA%\Prloom\<host>\<owner>\<repo>\`
   (`state.json` atomic tmp+rename, `logs/`, `worktrees/`). Loading a
   corrupt state file must error into Logs, never panic.
+- **New persisted `Settings` fields need `#[serde(default = ...)]`**
+  matching `Default` (see `default_true` for `auto_resolve_enabled`):
+  a plain `bool` deserializes a missing field as `false`. And
+  `SCHEMA_VERSION` is exact-match — bumping it makes every existing
+  file fail to load (trackers/settings lost), so prefer serde
+  defaults over a bump.
 - Core logic is testable without network: drive `tracking::engine`
   with `domain::test_support` snapshots; external commands via
   `command::fake::FakeRunner`. Integration tests can only use the
