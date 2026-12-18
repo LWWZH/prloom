@@ -185,7 +185,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_file_without_auto_field_loads_enabled() {
+    fn legacy_file_without_auto_field_loads_disabled() {
         let dir = tempfile::tempdir().unwrap();
         let storage = Storage::new(dir.path().to_path_buf());
         std::fs::write(
@@ -193,7 +193,7 @@ mod tests {
             r#"{"schema_version":1,"settings":{"worker_concurrency":3,"auto_round_limit":3,"poll_interval_seconds":15,"settlement_timeout_minutes":30},"trackers":[],"worker_registry":[]}"#,
         )
         .unwrap();
-        assert!(storage.load().unwrap().settings.auto_resolve_enabled);
+        assert!(!storage.load().unwrap().settings.auto_resolve_enabled);
     }
 
     #[test]

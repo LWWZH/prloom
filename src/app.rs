@@ -1,4 +1,4 @@
-use crate::command::{CommandRunner, TokioCommandRunner};
+use crate::command::{kill_process_tree, CommandRunner, TokioCommandRunner};
 use crate::config::settings::Settings;
 use crate::domain::*;
 use crate::git::repository::{check_dependencies, discover, push_url, DepsStatus, RepoDiscovery};
@@ -10,7 +10,7 @@ use crate::ui::{self, Tab};
 use crate::worker::executor::{run_worker, WorkerEvent, WorkerJob};
 use crate::worker::manager::{QueuedDispatch, WorkerInfo, WorkerStatus};
 use chrono::{DateTime, Utc};
-use crossterm::event::{Event as CrosstermEvent, KeyCode, KeyEvent};
+use crossterm::event::{Event as CrosstermEvent, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -141,6 +141,93 @@ enum PrepMsg {
     Done(Box<PrepOutcome>),
 }
 
+/// How long graceful shutdown waits for cancelled workers to report
+/// `Finished` before force-killing remaining process trees.
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+
+struct WorktreeScanOutcome {
+    /// Top-level directories currently under the storage worktrees root.
+    disk: Vec<PathBuf>,
+    /// Git registrations under the storage root whose directory is gone.
+    registered_missing: Vec<PathBuf>,
+    registered_error: Option<String>,
+    /// True when this scan was triggered by `C` to build the cleanup
+    /// confirmation modal (rather than a periodic pane refresh).
+    for_cleanup: bool,
+}
+
+enum WorktreeScanMsg {
+    Done(Box<WorktreeScanOutcome>),
+    Failed(String),
+}
+
+struct CleanupOutcome {
+    deleted: usize,
+    pruned: usize,
+    failed: usize,
+}
+
+enum CleanupMsg {
+    Done(CleanupOutcome),
+}
+
+/// Classification of one Prloom-managed worktree row in the
+/// In Progress pane. `Running` always wins (live workers are
+/// authoritative); the rest come from the cached disk/registration
+/// snapshot plus in-flight background deletions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreeKind {
+    Running { pr_number: u64, worker_id: String },
+    Deleting,
+    Orphan,
+    RegisteredMissing,
+}
+
+impl WorktreeKind {
+    fn rank(&self) -> u8 {
+        match self {
+            WorktreeKind::Running { .. } => 0,
+            WorktreeKind::Deleting => 1,
+            WorktreeKind::Orphan => 2,
+            WorktreeKind::RegisteredMissing => 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WorktreeRow {
+    pub path: PathBuf,
+    pub kind: WorktreeKind,
+}
+
+/// Delete a worktree directory tree (long-path aware, via the git
+/// helper) and append the result to `cleanup.log`. Shared by startup
+/// recovery and the interactive cleanup task; never call inline on
+/// the draw loop — use `spawn_blocking` or a spawned task.
+async fn delete_worktree_dir_logged(dest: PathBuf, cleanup_log: PathBuf) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let _ = std::fs::create_dir_all(cleanup_log.parent().unwrap_or(&cleanup_log));
+    let display = dest.display().to_string();
+    let res =
+        tokio::task::spawn_blocking(move || crate::git::worktree::delete_worktree_dir(&dest)).await;
+    let (line, out) = match res {
+        Ok(Ok(())) => (format!("deleted orphan {display}"), Ok(())),
+        Ok(Err(e)) => (format!("FAILED deleting orphan {display}: {e}"), Err(e)),
+        Err(e) => (
+            format!("cleanup task for {display} failed: {e}"),
+            Err(std::io::Error::other(e.to_string())),
+        ),
+    };
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&cleanup_log)
+    {
+        let _ = writeln!(f, "{line}");
+    }
+    out
+}
+
 pub struct App {
     runner: Arc<dyn CommandRunner>,
     cwd: PathBuf,
@@ -191,6 +278,30 @@ pub struct App {
     next_poll: tokio::time::Instant,
     worker_seq: u64,
     settling_warned: HashSet<u64>,
+    /// Graceful shutdown in progress: all workers cancelled, queue
+    /// dropped, loop stays alive until `Finished` events arrive (or
+    /// the grace deadline / a second quit forces tree-kills).
+    pub shutting_down: bool,
+    /// Second quit request while shutting down: kill trees now.
+    pub force_quit: bool,
+    pub shutdown_started_at: Option<tokio::time::Instant>,
+    /// Cleanup confirmation modal open (candidates computed).
+    pub show_cleanup_confirm: bool,
+    /// Candidates staged by the `C` scan, shown in the confirm modal.
+    /// (Distinct from the `cleanup_candidates()` computed method.)
+    pub pending_cleanup: Vec<PathBuf>,
+    pub cleanup_in_flight: bool,
+    pub worktree_scan_in_flight: bool,
+    /// True once at least one worktree scan has completed.
+    pub worktrees_scanned: bool,
+    /// Cached snapshot from the last worktree scan: directories
+    /// present under the storage worktrees root.
+    disk_worktrees: Vec<PathBuf>,
+    /// Cached registrations under the storage root with no directory.
+    registered_missing: Vec<PathBuf>,
+    /// Worktrees whose background deletion is in flight (inserted on
+    /// worker `Finished`, removed on `WorktreeDeleted`).
+    pending_deletes: HashSet<PathBuf>,
 }
 
 impl App {
@@ -239,6 +350,17 @@ impl App {
             next_poll: tokio::time::Instant::now(),
             worker_seq: 0,
             settling_warned: HashSet::new(),
+            shutting_down: false,
+            force_quit: false,
+            shutdown_started_at: None,
+            show_cleanup_confirm: false,
+            pending_cleanup: vec![],
+            cleanup_in_flight: false,
+            worktree_scan_in_flight: false,
+            worktrees_scanned: false,
+            disk_worktrees: vec![],
+            registered_missing: vec![],
+            pending_deletes: HashSet::new(),
         }
     }
 
@@ -265,9 +387,10 @@ impl App {
             .and_then(|p| p.lock().ok().map(|g| (*g).clone()))
     }
 
-    /// Banner shows while preparation or any PR fetch is in flight.
+    /// Banner shows while preparation, any PR fetch, or graceful
+    /// shutdown is in flight.
     pub fn banner_visible(&self) -> bool {
-        self.init_in_flight || self.refresh_in_flight
+        self.init_in_flight || self.refresh_in_flight || self.shutting_down
     }
 
     fn push_log(&mut self, level: LogLevel, pr: Option<u64>, message: impl Into<String>) {
@@ -393,6 +516,66 @@ impl App {
             .copied()
     }
 
+    /// All Prloom-managed worktrees for the In Progress pane, merged
+    /// from live workers (authoritative), in-flight deletions, and
+    /// the last disk/registration scan snapshot. Pure computation
+    /// over cached state — safe to call from draw.
+    pub fn worktree_rows(&self) -> Vec<WorktreeRow> {
+        if self.repo.is_none() {
+            return vec![];
+        }
+        let mut by_path: HashMap<PathBuf, WorktreeKind> = HashMap::new();
+        for p in &self.registered_missing {
+            by_path.insert(p.clone(), WorktreeKind::RegisteredMissing);
+        }
+        for p in &self.disk_worktrees {
+            let kind = if self.pending_deletes.contains(p) {
+                WorktreeKind::Deleting
+            } else {
+                WorktreeKind::Orphan
+            };
+            by_path.insert(p.clone(), kind);
+        }
+        for w in &self.workers {
+            if w.status.is_running() {
+                by_path.insert(
+                    w.worktree_path.clone(),
+                    WorktreeKind::Running {
+                        pr_number: w.pr_number,
+                        worker_id: w.id.clone(),
+                    },
+                );
+            }
+        }
+        let mut rows: Vec<WorktreeRow> = by_path
+            .into_iter()
+            .map(|(path, kind)| WorktreeRow { path, kind })
+            .collect();
+        rows.sort_by(|a, b| {
+            a.kind
+                .rank()
+                .cmp(&b.kind.rank())
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        rows
+    }
+
+    /// Worktrees the cleanup action may remove: orphans and
+    /// registered-but-missing entries under the storage root.
+    /// Running workers and in-flight deletions are always excluded.
+    pub fn cleanup_candidates(&self) -> Vec<PathBuf> {
+        self.worktree_rows()
+            .into_iter()
+            .filter(|r| {
+                matches!(
+                    r.kind,
+                    WorktreeKind::Orphan | WorktreeKind::RegisteredMissing
+                )
+            })
+            .map(|r| r.path)
+            .collect()
+    }
+
     fn save_state(&self) {
         let state = PersistedState {
             schema_version: crate::persistence::storage::SCHEMA_VERSION,
@@ -467,6 +650,18 @@ impl App {
         self.init_in_flight = false;
         self.deps = out.deps;
         self.repo = out.repo;
+        // A retry that discovers a different repo changes the storage
+        // root: drop the previous repo's worktree snapshot so its rows
+        // can't flash (or be staged for cleanup) under the new repo.
+        // The scan spawned right after applying this outcome rebuilds it.
+        if self.storage.root != out.storage.root {
+            self.disk_worktrees.clear();
+            self.registered_missing.clear();
+            self.pending_deletes.clear();
+            self.pending_cleanup.clear();
+            self.show_cleanup_confirm = false;
+            self.worktrees_scanned = false;
+        }
         self.storage = out.storage;
         self.settings = out.settings;
         for (n, t) in out.trackers {
@@ -561,35 +756,8 @@ impl App {
                                             self.storage.logs_dir().join("cleanup.log");
                                         let dest = p.clone();
                                         tokio::spawn(async move {
-                                            let _ = tokio::fs::create_dir_all(
-                                                cleanup_log.parent().unwrap_or(&cleanup_log),
-                                            )
-                                            .await;
-                                            let res = tokio::task::spawn_blocking(move || {
-                                                crate::git::worktree::delete_worktree_dir(&dest)
-                                            })
-                                            .await;
-                                            let line = match res {
-                                                Ok(Ok(())) => {
-                                                    format!("deleted orphan {}", p.display())
-                                                }
-                                                Ok(Err(e)) => format!(
-                                                    "FAILED deleting orphan {}: {e}",
-                                                    p.display()
-                                                ),
-                                                Err(e) => format!(
-                                                    "cleanup task for {} failed: {e}",
-                                                    p.display()
-                                                ),
-                                            };
-                                            use std::io::Write as _;
-                                            if let Ok(mut f) = std::fs::OpenOptions::new()
-                                                .create(true)
-                                                .append(true)
-                                                .open(&cleanup_log)
-                                            {
-                                                let _ = writeln!(f, "{line}");
-                                            }
+                                            let _ =
+                                                delete_worktree_dir_logged(dest, cleanup_log).await;
                                         });
                                     }
                                     self.set_prep_stage(PrepStage::RecoveringWorktrees {
@@ -649,7 +817,7 @@ impl App {
     }
 
     fn spawn_refresh(&mut self, tx: &mpsc::UnboundedSender<RefreshMsg>) {
-        if self.refresh_in_flight {
+        if self.refresh_in_flight || self.shutting_down {
             return;
         }
         let Some(client) = self.client.clone() else {
@@ -666,6 +834,188 @@ impl App {
                 .map_err(|e| e.to_string());
             let _ = tx.send(RefreshMsg::Done(res));
         });
+    }
+
+    /// Spawn a background scan of Prloom worktrees: top-level dirs
+    /// on disk plus git registrations under the storage root whose
+    /// directory is gone. Never runs in the draw loop.
+    fn spawn_worktree_scan(
+        &mut self,
+        tx: &mpsc::UnboundedSender<WorktreeScanMsg>,
+        for_cleanup: bool,
+    ) {
+        if self.shutting_down || self.repo.is_none() {
+            return;
+        }
+        if self.worktree_scan_in_flight {
+            if for_cleanup {
+                self.status_message = Some("worktree scan already running…".into());
+            }
+            return;
+        }
+        let repo_root = self.repo.as_ref().map(|r| r.root.clone()).unwrap();
+        let root = self.storage.worktrees_dir();
+        let runner = self.runner.clone();
+        let tx = tx.clone();
+        self.worktree_scan_in_flight = true;
+        tokio::spawn(async move {
+            let disk = match std::fs::read_dir(&root) {
+                Ok(entries) => entries
+                    .filter_map(|e| e.ok())
+                    .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                    .map(|e| e.path())
+                    .collect::<Vec<_>>(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+                Err(e) => {
+                    let _ = tx.send(WorktreeScanMsg::Failed(format!(
+                        "read {}: {e}",
+                        root.display()
+                    )));
+                    return;
+                }
+            };
+            let (registered_missing, registered_error) =
+                match crate::git::worktree::list_worktrees(runner.as_ref(), &repo_root).await {
+                    Ok(regs) => {
+                        let missing = regs
+                            .into_iter()
+                            .map(|r| r.path)
+                            .filter(|p| p.starts_with(&root) && !disk.contains(p))
+                            .collect();
+                        (missing, None)
+                    }
+                    Err(e) => (vec![], Some(e.to_string())),
+                };
+            let _ = tx.send(WorktreeScanMsg::Done(Box::new(WorktreeScanOutcome {
+                disk,
+                registered_missing,
+                registered_error,
+                for_cleanup,
+            })));
+        });
+    }
+
+    fn handle_worktree_scan(&mut self, msg: WorktreeScanMsg) {
+        self.worktree_scan_in_flight = false;
+        match msg {
+            WorktreeScanMsg::Failed(e) => {
+                self.log_error(None, format!("worktree scan failed: {e}"));
+                self.status_message = Some("⚠ worktree scan failed — see Logs".into());
+            }
+            WorktreeScanMsg::Done(out) => {
+                self.disk_worktrees = out.disk;
+                self.registered_missing = out.registered_missing;
+                self.worktrees_scanned = true;
+                // Retire deletion markers whose directories are gone;
+                // survivors stay until `WorktreeDeleted` or a later
+                // scan finds them missing.
+                self.pending_deletes
+                    .retain(|p| self.disk_worktrees.contains(p));
+                if let Some(e) = &out.registered_error {
+                    self.log_warn(
+                        None,
+                        format!("git worktree list failed (registrations unavailable): {e}"),
+                    );
+                }
+                if out.for_cleanup && !self.shutting_down {
+                    let cands = self.cleanup_candidates();
+                    if cands.is_empty() {
+                        self.status_message = Some("no orphan worktrees to clean".into());
+                        self.log_info(None, "cleanup: no orphan Prloom worktrees found");
+                    } else {
+                        self.log_info(
+                            None,
+                            format!(
+                                "cleanup: {} orphan/stale worktree(s) pending confirmation",
+                                cands.len()
+                            ),
+                        );
+                        self.pending_cleanup = cands;
+                        self.show_cleanup_confirm = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Execute a confirmed cleanup: unregister + prune each candidate
+    /// in git, then delete its directory (awaited in the task, logged
+    /// to cleanup.log). Candidates are re-filtered against the live
+    /// running set so a worker can never be swept up.
+    fn spawn_cleanup(&mut self, tx: &mpsc::UnboundedSender<CleanupMsg>) {
+        if self.cleanup_in_flight {
+            self.status_message = Some("cleanup already running…".into());
+            return;
+        }
+        let Some(repo_root) = self.repo.as_ref().map(|r| r.root.clone()) else {
+            return;
+        };
+        let running: HashSet<PathBuf> = self
+            .workers
+            .iter()
+            .filter(|w| w.status.is_running())
+            .map(|w| w.worktree_path.clone())
+            .collect();
+        let candidates: Vec<PathBuf> = std::mem::take(&mut self.pending_cleanup)
+            .into_iter()
+            .filter(|p| !running.contains(p) && !self.pending_deletes.contains(p))
+            .collect();
+        if candidates.is_empty() {
+            self.status_message =
+                Some("nothing to clean (running/pending worktrees excluded)".into());
+            return;
+        }
+        let total = candidates.len();
+        let cleanup_log = self.storage.logs_dir().join("cleanup.log");
+        let runner = self.runner.clone();
+        let tx = tx.clone();
+        self.cleanup_in_flight = true;
+        self.status_message = Some(format!("cleaning {total} worktree(s)…"));
+        tokio::spawn(async move {
+            let mut deleted = 0usize;
+            let mut pruned = 0usize;
+            let mut failed = 0usize;
+            for p in candidates {
+                let present = p.exists();
+                crate::git::worktree::unregister_worktree(runner.as_ref(), &repo_root, &p).await;
+                if !present {
+                    // Registered-but-missing: unregister+prune is the
+                    // whole job; there is no directory to delete.
+                    pruned += 1;
+                    continue;
+                }
+                match delete_worktree_dir_logged(p, cleanup_log.clone()).await {
+                    Ok(()) => deleted += 1,
+                    Err(_) => failed += 1,
+                }
+            }
+            let _ = tx.send(CleanupMsg::Done(CleanupOutcome {
+                deleted,
+                pruned,
+                failed,
+            }));
+        });
+    }
+
+    fn handle_cleanup_done(
+        &mut self,
+        msg: CleanupMsg,
+        worktree_tx: &mpsc::UnboundedSender<WorktreeScanMsg>,
+    ) {
+        self.cleanup_in_flight = false;
+        let CleanupMsg::Done(out) = msg;
+        let summary = format!(
+            "cleanup done: {} deleted, {} pruned, {} failed",
+            out.deleted, out.pruned, out.failed
+        );
+        if out.failed > 0 {
+            self.log_warn(None, summary.clone());
+        } else {
+            self.log_info(None, summary.clone());
+        }
+        self.status_message = Some(summary);
+        // Refresh the pane snapshot so removed rows disappear.
+        self.spawn_worktree_scan(worktree_tx, false);
     }
 
     fn handle_refresh(
@@ -749,6 +1099,11 @@ impl App {
                     }
                 }
                 for n in to_enqueue {
+                    // Bookkeeping above still progressed during
+                    // shutdown, but nothing new may be dispatched.
+                    if self.shutting_down {
+                        continue;
+                    }
                     if let Some(pr) = self.prs.iter().find(|p| p.number == n).cloned() {
                         let ev = self.evaluation_of(n).unwrap();
                         self.enqueue(pr.number, DispatchSource::Auto, ev);
@@ -781,6 +1136,9 @@ impl App {
     }
 
     fn spawn_revalidations(&mut self, reval_tx: &mpsc::UnboundedSender<RevalMsg>) {
+        if self.shutting_down {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -825,6 +1183,16 @@ impl App {
         worker_tx: &mpsc::UnboundedSender<WorkerEvent>,
     ) {
         self.revalidating = self.revalidating.saturating_sub(1);
+        if self.shutting_down {
+            self.log_info(
+                Some(msg.pr_number),
+                format!(
+                    "queue start cancelled for PR #{}: app shutting down (not counted)",
+                    msg.pr_number
+                ),
+            );
+            return;
+        }
         let snapshot = match msg.result {
             Err(e) => {
                 self.log_warn(Some(msg.pr_number), format!("queue start cancelled for PR #{}: targeted refresh failed ({e}); not counted", msg.pr_number));
@@ -941,6 +1309,7 @@ impl App {
             tail: Arc::new(std::sync::Mutex::new(vec![])),
             cancel: Arc::new(AtomicBool::new(false)),
             round_label: format!("r{tracker_round}"),
+            pid: None,
         };
         let cancel = info.cancel.clone();
         let tail = info.tail.clone();
@@ -973,6 +1342,7 @@ impl App {
                 pr_number,
                 source,
                 signature,
+                pid,
             } => {
                 let (episode, round, limit, sha) = {
                     if let Some(w) = self.workers.iter().find(|w| w.id == worker_id) {
@@ -1000,6 +1370,7 @@ impl App {
                     }
                 };
                 if let Some(w) = self.workers.iter_mut().find(|w| w.id == worker_id) {
+                    w.pid = pid;
                     w.round_label = format!("E{episode} R{round}");
                     let reasons = w.reasons.clone();
                     self.log_info(
@@ -1028,8 +1399,17 @@ impl App {
                     outcome,
                     WorkerOutcome::CancelledNoPush | WorkerOutcome::CancelledAfterPush { .. }
                 );
+                let mut finished_path = None;
                 if let Some(pos) = self.workers.iter().position(|w| w.id == worker_id) {
+                    finished_path = Some(self.workers[pos].worktree_path.clone());
                     self.workers.remove(pos);
+                }
+                // The executor unregisters synchronously before
+                // `Finished` and deletes in the background; track the
+                // in-flight deletion so the pane labels it "deleting"
+                // (and cleanup excludes it) until `WorktreeDeleted`.
+                if let Some(p) = finished_path {
+                    self.pending_deletes.insert(p);
                 }
                 let now = Utc::now();
                 if let Some(t) = self.trackers.get_mut(&pr_number) {
@@ -1055,6 +1435,18 @@ impl App {
                 );
                 self.status_message = Some(format!("PR #{pr_number}: {}", outcome.stop_reason()));
                 self.save_state();
+            }
+            WorkerEvent::WorktreeDeleted { path, ok } => {
+                self.pending_deletes.remove(&path);
+                if !ok {
+                    self.log_warn(
+                        None,
+                        format!(
+                            "background deletion failed for {}; orphan remains (press C to clean)",
+                            path.display()
+                        ),
+                    );
+                }
             }
             WorkerEvent::Log { pr, warn, message } => {
                 if warn {
@@ -1139,6 +1531,64 @@ impl App {
             );
             self.status_message = Some(format!("cancelled queued PR #{}", q.pr_number));
         }
+    }
+
+    /// Unified quit path for `q` and Ctrl+C. With no workers running
+    /// or queued this is the immediate exit. Otherwise it starts
+    /// graceful shutdown: queue dropped (not counted), every running
+    /// worker cancelled (executor tree-kills OpenCode and records
+    /// the outcome), and the loop stays alive until all `Finished`
+    /// events arrive or `SHUTDOWN_GRACE` expires. A second call
+    /// forces immediate tree-kills of the tracked PIDs.
+    pub fn request_quit(&mut self) {
+        if self.force_quit {
+            return;
+        }
+        if self.shutting_down {
+            self.force_quit = true;
+            self.log_warn(
+                None,
+                "force quit requested: stopping remaining workers immediately",
+            );
+            return;
+        }
+        let running: Vec<(String, u64)> = self
+            .workers
+            .iter()
+            .filter(|w| w.status.is_running())
+            .map(|w| (w.id.clone(), w.pr_number))
+            .collect();
+        if running.is_empty() && self.queue.is_empty() {
+            self.should_quit = true;
+            return;
+        }
+        self.shutting_down = true;
+        self.shutdown_started_at = Some(tokio::time::Instant::now());
+        self.show_cleanup_confirm = false;
+        let queued: Vec<u64> = self.queue.iter().map(|q| q.pr_number).collect();
+        self.queue.clear();
+        for n in queued {
+            self.log_warn(
+                Some(n),
+                format!("dropped queued worker for PR #{n} on quit (not counted)"),
+            );
+        }
+        for (id, prn) in &running {
+            self.log_warn(
+                Some(*prn),
+                format!("cancelling worker {id} for PR #{prn} on quit"),
+            );
+        }
+        for w in self.workers.iter_mut() {
+            if w.status.is_running() {
+                w.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                w.status = WorkerStatus::Cancelling;
+            }
+        }
+        self.status_message = Some(format!(
+            "Shutting down: cancelling {} worker(s) (q again to force)",
+            running.len()
+        ));
     }
 
     /// Flip the global auto-resolve switch. Running workers finish;
@@ -1248,12 +1698,30 @@ impl App {
         reval_tx: &mpsc::UnboundedSender<RevalMsg>,
         refresh_tx: &mpsc::UnboundedSender<RefreshMsg>,
         prep_tx: &mpsc::UnboundedSender<PrepMsg>,
+        cleanup_tx: &mpsc::UnboundedSender<CleanupMsg>,
+        worktree_tx: &mpsc::UnboundedSender<WorktreeScanMsg>,
     ) {
+        // Ctrl+C quits (raw mode delivers it as a key event, so the
+        // terminal never raises SIGINT). Checked first so it works in
+        // every state, including during preparation and search.
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+        {
+            self.request_quit();
+            return;
+        }
+        // During graceful shutdown only quit (force) is honored.
+        if self.shutting_down {
+            if key.code == KeyCode::Char('q') {
+                self.request_quit();
+            }
+            return;
+        }
         // While preparation runs, only quit is honored: applying the
         // outcome would clobber anything toggled against defaults.
         if self.init_in_flight {
             if key.code == KeyCode::Char('q') {
-                self.should_quit = true;
+                self.request_quit();
             }
             return;
         }
@@ -1272,13 +1740,40 @@ impl App {
             }
             return;
         }
+        // Cleanup confirmation modal: `y`/Enter executes, every
+        // other key (including `q`) simply cancels the modal.
+        if self.show_cleanup_confirm {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    self.show_cleanup_confirm = false;
+                    self.spawn_cleanup(cleanup_tx);
+                }
+                _ => {
+                    self.show_cleanup_confirm = false;
+                    self.status_message = Some("cleanup cancelled".into());
+                }
+            }
+            return;
+        }
         if self.fatal_error.is_some() {
             match key.code {
-                KeyCode::Char('q') => self.should_quit = true,
+                KeyCode::Char('q') => self.request_quit(),
                 KeyCode::Char('r') => {
                     self.spawn_prep(prep_tx);
                 }
                 _ => {}
+            }
+            return;
+        }
+        // `C` (uppercase; lowercase `c` is a filter/cancel key)
+        // starts a fresh worktree scan for the cleanup modal.
+        if key.code == KeyCode::Char('C') {
+            if self.repo.is_some() {
+                self.help = false;
+                self.status_message = Some("scanning worktrees…".into());
+                self.spawn_worktree_scan(worktree_tx, true);
+            } else {
+                self.status_message = Some("cleanup unavailable: no repository loaded".into());
             }
             return;
         }
@@ -1287,7 +1782,7 @@ impl App {
                 self.help = !self.help;
                 return;
             }
-            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('q') => self.request_quit(),
             KeyCode::Char('1') => self.tab = Tab::Dashboard,
             KeyCode::Char('2') => self.tab = Tab::InProgress,
             KeyCode::Char('3') => self.tab = Tab::Logs,
@@ -1425,6 +1920,8 @@ impl App {
         let (reval_tx, mut reval_rx) = mpsc::unbounded_channel::<RevalMsg>();
         let (worker_tx, mut worker_rx) = mpsc::unbounded_channel::<WorkerEvent>();
         let (prep_tx, mut prep_rx) = mpsc::unbounded_channel::<PrepMsg>();
+        let (cleanup_tx, mut cleanup_rx) = mpsc::unbounded_channel::<CleanupMsg>();
+        let (worktree_tx, mut worktree_rx) = mpsc::unbounded_channel::<WorktreeScanMsg>();
 
         self.spawn_prep(&prep_tx);
 
@@ -1439,11 +1936,12 @@ impl App {
                             if self.client.is_some() {
                                 self.spawn_refresh(&refresh_tx);
                             }
+                            self.spawn_worktree_scan(&worktree_tx, false);
                         }
                     }
                 }
                 Some(key) = key_rx.recv() => {
-                    self.handle_key(key, &reval_tx, &refresh_tx, &prep_tx).await;
+                    self.handle_key(key, &reval_tx, &refresh_tx, &prep_tx, &cleanup_tx, &worktree_tx).await;
                 }
                 Some(ev) = worker_rx.recv() => {
                     self.handle_worker_event(ev);
@@ -1461,10 +1959,22 @@ impl App {
                     self.handle_revalidation(msg, &worker_tx);
                     self.spawn_revalidations(&reval_tx);
                 }
+                Some(msg) = cleanup_rx.recv() => {
+                    self.handle_cleanup_done(msg, &worktree_tx);
+                }
+                Some(msg) = worktree_rx.recv() => {
+                    self.handle_worktree_scan(msg);
+                }
                 _ = tokio::time::sleep(Duration::from_millis(200)) => {
                     self.tick = self.tick.wrapping_add(1);
-                    if self.client.is_some() && !self.refresh_in_flight && tokio::time::Instant::now() >= self.next_poll {
+                    if self.client.is_some() && !self.refresh_in_flight && !self.shutting_down && tokio::time::Instant::now() >= self.next_poll {
                         self.spawn_refresh(&refresh_tx);
+                    }
+                    // Periodic worktree snapshot refresh (~5s) so the
+                    // In Progress pane reflects on-disk reality
+                    // without any draw-loop IO.
+                    if self.tick % 25 == 0 && self.repo.is_some() && !self.shutting_down {
+                        self.spawn_worktree_scan(&worktree_tx, false);
                     }
                     // Clamp worker selection.
                     let running = self.workers.iter().filter(|w| w.status.is_running()).count();
@@ -1482,6 +1992,40 @@ impl App {
                     self.save_state();
                 }
                 break;
+            }
+            if self.shutting_down {
+                let running = self
+                    .workers
+                    .iter()
+                    .filter(|w| w.status.is_running())
+                    .count();
+                let deadline_exceeded = self
+                    .shutdown_started_at
+                    .map(|t| t.elapsed() >= SHUTDOWN_GRACE)
+                    .unwrap_or(false);
+                if self.force_quit || deadline_exceeded {
+                    // Tree-kill every straggler by its tracked PID.
+                    // Workers still listed as running in the saved
+                    // registry are recovered (and suppressed) by the
+                    // next startup, exactly like a crash.
+                    for w in &self.workers {
+                        if w.status.is_running() {
+                            if let Some(pid) = w.pid {
+                                kill_process_tree(pid).await;
+                            }
+                        }
+                    }
+                    if self.repo.is_some() {
+                        self.save_state();
+                    }
+                    break;
+                }
+                if running == 0 && !self.cleanup_in_flight {
+                    if self.repo.is_some() {
+                        self.save_state();
+                    }
+                    break;
+                }
             }
         }
         Ok(())
@@ -1507,6 +2051,126 @@ mod tests {
         assert_eq!(p.percent(), 100);
     }
 
+    fn test_worker(pr_number: u64, worktree_path: PathBuf) -> WorkerInfo {
+        WorkerInfo {
+            id: format!("w1-pr{pr_number}"),
+            pr_number,
+            source: DispatchSource::Auto,
+            reasons: vec![],
+            dispatch_reasons: vec![],
+            dispatch_sha: "abc123".into(),
+            started_at: Utc::now(),
+            status: WorkerStatus::Running,
+            worktree_path,
+            log_path: PathBuf::from("/tmp/worker.log"),
+            tail: Arc::new(std::sync::Mutex::new(vec![])),
+            cancel: Arc::new(AtomicBool::new(false)),
+            round_label: "r1".into(),
+            pid: Some(1234),
+        }
+    }
+
+    #[test]
+    fn request_quit_immediate_when_idle() {
+        let mut app = App::new(PathBuf::from("."));
+        app.request_quit();
+        assert!(app.should_quit);
+        assert!(!app.shutting_down);
+    }
+
+    #[test]
+    fn request_quit_cancels_workers_clears_queue_then_forces() {
+        let mut app = App::new(PathBuf::from("."));
+        app.workers
+            .push(test_worker(42, PathBuf::from("/data/worktrees/pr42-x")));
+        app.queue.push(QueuedDispatch {
+            pr_number: 7,
+            source: DispatchSource::Manual,
+            enqueued_at: Utc::now(),
+            categories: "ci".into(),
+        });
+        app.request_quit();
+        assert!(app.shutting_down);
+        assert!(!app.should_quit);
+        assert!(app.queue.is_empty(), "queued work dropped, not counted");
+        let w = &app.workers[0];
+        assert!(w.cancel.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(w.status, WorkerStatus::Cancelling);
+        assert!(!app.force_quit);
+        app.request_quit();
+        assert!(app.force_quit, "second quit forces immediate stop");
+    }
+
+    #[test]
+    fn cleanup_candidates_exclude_running_and_deleting() {
+        let mut app = App::new(PathBuf::from("."));
+        app.repo = Some(RepoDiscovery {
+            root: PathBuf::from("/repo"),
+            remote_name: "origin".into(),
+            remote_url: "https://github.com/me/repo.git".into(),
+            repo: RepositoryId::new(
+                "github.com".to_string(),
+                "me".to_string(),
+                "repo".to_string(),
+            ),
+        });
+        let running = PathBuf::from("/data/worktrees/pr1-running");
+        let deleting = PathBuf::from("/data/worktrees/pr2-deleting");
+        let orphan = PathBuf::from("/data/worktrees/pr3-orphan");
+        let missing = PathBuf::from("/data/worktrees/pr4-missing");
+        let preparing = PathBuf::from("/data/worktrees/pr5-preparing");
+        app.disk_worktrees = vec![running.clone(), deleting.clone(), orphan.clone()];
+        app.registered_missing = vec![missing.clone()];
+        app.pending_deletes.insert(deleting.clone());
+        let mut prep = test_worker(5, preparing.clone());
+        prep.status = WorkerStatus::PreparingWorktree;
+        app.workers.push(test_worker(1, running.clone()));
+        app.workers.push(prep);
+
+        let rows = app.worktree_rows();
+        // Running overlay wins even for a worktree with no disk entry yet.
+        assert!(rows
+            .iter()
+            .any(|r| r.path == preparing
+                && matches!(r.kind, WorktreeKind::Running { pr_number: 5, .. })));
+        assert!(rows
+            .iter()
+            .any(|r| r.path == running
+                && matches!(r.kind, WorktreeKind::Running { pr_number: 1, .. })));
+        assert!(rows
+            .iter()
+            .any(|r| r.path == deleting && r.kind == WorktreeKind::Deleting));
+
+        let cands = app.cleanup_candidates();
+        assert_eq!(cands, vec![orphan, missing]);
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_requests_quit_even_while_searching() {
+        let mut app = App::new(PathBuf::from("."));
+        app.search_active = true;
+        let (reval_tx, _reval_rx) = mpsc::unbounded_channel();
+        let (refresh_tx, _refresh_rx) = mpsc::unbounded_channel();
+        let (prep_tx, _prep_rx) = mpsc::unbounded_channel();
+        let (cleanup_tx, _cleanup_rx) = mpsc::unbounded_channel();
+        let (worktree_tx, _worktree_rx) = mpsc::unbounded_channel();
+        let key = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        app.handle_key(
+            key,
+            &reval_tx,
+            &refresh_tx,
+            &prep_tx,
+            &cleanup_tx,
+            &worktree_tx,
+        )
+        .await;
+        assert!(app.should_quit, "Ctrl+C must quit even mid-search");
+        assert!(
+            app.search_active,
+            "quit takes precedence without toggling search"
+        );
+    }
+
     #[test]
     fn banner_visible_only_while_prep_or_fetch_in_flight() {
         let mut app = App::new(PathBuf::from("."));
@@ -1518,5 +2182,7 @@ mod tests {
         assert!(app.banner_visible());
         app.refresh_in_flight = false;
         assert!(!app.banner_visible());
+        app.shutting_down = true;
+        assert!(app.banner_visible());
     }
 }

@@ -176,6 +176,54 @@ pub async fn unregister_worktree(runner: &dyn CommandRunner, repo_root: &Path, d
         .await;
 }
 
+/// One entry from `git worktree list --porcelain`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredWorktree {
+    pub path: PathBuf,
+    /// Git marks registrations whose directory has vanished `prunable`.
+    pub prunable: bool,
+}
+
+/// Parse `git worktree list --porcelain` output. Entry paths are the
+/// rest of the `worktree ` line, so paths containing spaces survive.
+fn parse_worktree_list(text: &str) -> Vec<RegisteredWorktree> {
+    let mut out: Vec<RegisteredWorktree> = Vec::new();
+    for line in text.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            out.push(RegisteredWorktree {
+                path: PathBuf::from(path.trim()),
+                prunable: false,
+            });
+        } else if line.starts_with("prunable") {
+            if let Some(last) = out.last_mut() {
+                last.prunable = true;
+            }
+        }
+    }
+    out
+}
+
+/// List every worktree registration git knows about for this repo.
+/// Callers filter to the paths they own (Prloom storage root); the
+/// user's own manual worktrees elsewhere must never be touched.
+pub async fn list_worktrees(
+    runner: &dyn CommandRunner,
+    repo_root: &Path,
+) -> Result<Vec<RegisteredWorktree>> {
+    let out = run_ok(
+        runner,
+        &spec(
+            "git",
+            vec!["worktree".into(), "list".into(), "--porcelain".into()],
+            Some(repo_root.to_path_buf()),
+            30,
+        ),
+        PrloomError::WorktreeCreationFailed,
+    )
+    .await?;
+    Ok(parse_worktree_list(&out))
+}
+
 /// Blocking directory deletion for a worktree tree. Call via
 /// `tokio::task::spawn_blocking`, never inline on an async path.
 pub fn delete_worktree_dir(dest: &Path) -> std::io::Result<()> {
@@ -323,6 +371,49 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sha.as_deref(), Some("abc123"));
+    }
+
+    #[test]
+    fn parse_worktree_list_handles_spaces_and_prunable() {
+        let text = "worktree /repo/main\nHEAD abc123\nbranch refs/heads/main\n\nworktree /repo/wt with space\nHEAD def456\nlocked initializing\n\nworktree /repo/gone\nHEAD 789abc\nprunable gitdir file points to non-existent location\n";
+        let got = parse_worktree_list(text);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0].path, PathBuf::from("/repo/main"));
+        assert!(!got[0].prunable);
+        assert_eq!(got[1].path, PathBuf::from("/repo/wt with space"));
+        assert!(!got[1].prunable);
+        assert_eq!(got[2].path, PathBuf::from("/repo/gone"));
+        assert!(got[2].prunable);
+    }
+
+    #[tokio::test]
+    async fn list_worktrees_runs_porcelain() {
+        let r = FakeRunner::new();
+        r.on(
+            "git",
+            CommandOutput {
+                code: Some(0),
+                stdout: "worktree /r/a\nHEAD x\nbranch refs/heads/a\n".into(),
+                stderr: String::new(),
+            },
+        );
+        let got = list_worktrees(&r, Path::new("/r")).await.unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].path, PathBuf::from("/r/a"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_match_across_separators() {
+        // `git worktree list --porcelain` emits forward slashes on
+        // Windows (C:/…) while Prloom's storage paths use backslashes;
+        // the scan's under-root filter and disk matching rely on
+        // Path comparing equal across separator styles.
+        let git_path = PathBuf::from("C:/data/worktrees/pr1-test");
+        let our_path = PathBuf::from(r"C:\data\worktrees\pr1-test");
+        assert_eq!(git_path, our_path);
+        assert!(git_path.starts_with(Path::new(r"C:\data\worktrees")));
+        assert!(our_path.starts_with(Path::new("C:/data/worktrees")));
     }
 
     #[tokio::test]

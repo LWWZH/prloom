@@ -1,4 +1,4 @@
-use crate::app::{App, Filter, PrepStage};
+use crate::app::{App, Filter, PrepStage, WorktreeKind, SHUTDOWN_GRACE};
 use crate::domain::*;
 use crate::logging::event::LogLevel;
 use crate::tracking::engine::Phase;
@@ -80,6 +80,18 @@ fn draw_banner(frame: &mut Frame, app: &App, area: Rect) {
             format!("{spinner} {}  ·  {}s", p.label(), p.elapsed_secs()),
             p.percent(),
         )
+    } else if app.shutting_down {
+        let running = app.workers.iter().filter(|w| w.status.is_running()).count();
+        let elapsed = app
+            .shutdown_started_at
+            .map(|t| t.elapsed().as_secs())
+            .unwrap_or(0);
+        let percent = ((elapsed * 100) / SHUTDOWN_GRACE.as_secs().max(1)).min(100) as u16;
+        (
+            " Shutting down ",
+            format!("{spinner} Stopping {running} worker(s)…  ·  {elapsed}s  ·  q again to force"),
+            percent,
+        )
     } else {
         match app.fetch_snapshot() {
             Some(f) => (
@@ -158,6 +170,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
 
     if app.help {
         draw_help(frame, size);
+    }
+    if app.show_cleanup_confirm {
+        draw_cleanup_confirm(frame, app, size);
     }
 }
 
@@ -287,10 +302,10 @@ fn footer(app: &App) -> Paragraph<'_> {
         "Search: type to filter · Enter/Esc to finish"
     } else {
         match app.tab {
-            Tab::Dashboard => "↑↓ select · Enter detail · r resolve · A auto on/off · f refresh · o open PR · / search · 1-4 tabs · ? help · q quit",
-            Tab::InProgress => "↑↓ select · x cancel worker · Enter toggle log · 1-4 tabs · ? help · q quit",
-            Tab::Logs => "↑↓ scroll · p filter by selected PR · a all logs · 1-4 tabs · ? help · q quit",
-            Tab::Settings => "↑↓ select · ←→ adjust · 1-4 tabs · ? help · q quit",
+            Tab::Dashboard => "↑↓ select · Enter detail · r resolve · A auto on/off · f refresh · o open PR · / search · 1-4 tabs · ? help · C cleanup · q quit",
+            Tab::InProgress => "↑↓ select · x cancel worker · Enter toggle log · 1-4 tabs · ? help · C cleanup · q quit",
+            Tab::Logs => "↑↓ scroll · p filter by selected PR · a all logs · 1-4 tabs · ? help · C cleanup · q quit",
+            Tab::Settings => "↑↓ select · ←→ adjust · 1-4 tabs · ? help · C cleanup · q quit",
         }
     };
     Paragraph::new(vec![
@@ -632,12 +647,13 @@ fn draw_in_progress(frame: &mut Frame, app: &App, area: Rect) {
         .iter()
         .filter(|w| w.status.is_running())
         .collect();
-    let list_h = if app.show_full_log { 10 } else { 12 };
+    let list_h = if app.show_full_log { 6 } else { 8 };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(list_h),
-            Constraint::Min(4),
+            Constraint::Min(3),
+            Constraint::Length(list_h),
             Constraint::Length(3),
         ])
         .split(area);
@@ -649,7 +665,7 @@ fn draw_in_progress(frame: &mut Frame, app: &App, area: Rect) {
     for (i, w) in running.iter().enumerate() {
         let dur = w.duration(app.now());
         let line = format!(
-            "{}. PR #{} · {} · {} · round {} · [{}] · {} · {}s · wt {} · log {}",
+            "{}. PR #{} · {} · {} · round {} · [{}] · {} · {}s · log {}",
             i + 1,
             w.pr_number,
             w.id,
@@ -658,7 +674,6 @@ fn draw_in_progress(frame: &mut Frame, app: &App, area: Rect) {
             w.reasons.join(","),
             w.status.label(),
             dur.num_seconds(),
-            w.worktree_path.display(),
             w.log_path.display(),
         );
         items.push(ListItem::new(truncate(&line, chunks[0].width as usize)));
@@ -691,6 +706,8 @@ fn draw_in_progress(frame: &mut Frame, app: &App, area: Rect) {
         chunks[1],
     );
 
+    draw_worktrees(frame, app, chunks[2]);
+
     let tail_text = app
         .selected_worker()
         .map(|w| {
@@ -719,8 +736,57 @@ fn draw_in_progress(frame: &mut Frame, app: &App, area: Rect) {
                 " Worker output (Enter: full tail · x: cancel) ",
             ))
             .wrap(Wrap { trim: false }),
-        chunks[2],
+        chunks[3],
     );
+}
+
+/// All Prloom-managed worktrees (under the storage root): live
+/// workers, in-flight deletions, on-disk orphans, and git
+/// registrations whose directory is gone. The user's own manual
+/// git worktrees outside the storage root are never shown here.
+fn draw_worktrees(frame: &mut Frame, app: &App, area: Rect) {
+    let rows = app.worktree_rows();
+    let count =
+        |pred: &dyn Fn(&WorktreeKind) -> bool| rows.iter().filter(|r| pred(&r.kind)).count();
+    let title = format!(
+        " Worktrees ({}: {} running · {} deleting · {} orphan · {} missing) ",
+        rows.len(),
+        count(&|k| matches!(k, WorktreeKind::Running { .. })),
+        count(&|k| matches!(k, WorktreeKind::Deleting)),
+        count(&|k| matches!(k, WorktreeKind::Orphan)),
+        count(&|k| matches!(k, WorktreeKind::RegisteredMissing)),
+    );
+    let width = area.width.saturating_sub(2) as usize;
+    let mut items: Vec<ListItem> = Vec::new();
+    if app.repo.is_none() {
+        items.push(ListItem::new("(no repository loaded)"));
+    } else if rows.is_empty() {
+        if app.worktrees_scanned {
+            items.push(ListItem::new("No Prloom worktrees on disk."));
+        } else {
+            items.push(ListItem::new("Scanning worktrees…"));
+        }
+    }
+    for r in &rows {
+        let name = r
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| r.path.display().to_string());
+        let label = match &r.kind {
+            WorktreeKind::Running {
+                pr_number,
+                worker_id,
+            } => format!("PR #{pr_number} · {worker_id} · running"),
+            WorktreeKind::Deleting => "deleting…".to_string(),
+            WorktreeKind::Orphan => "orphan — press C to clean".to_string(),
+            WorktreeKind::RegisteredMissing => {
+                "registered — missing on disk (C prunes)".to_string()
+            }
+        };
+        items.push(ListItem::new(truncate(&format!("{name} · {label}"), width)));
+    }
+    frame.render_widget(List::new(items).block(styled_block(&title)), area);
 }
 
 fn draw_logs(frame: &mut Frame, app: &App, area: Rect) {
@@ -765,7 +831,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
     let s = &app.settings;
     let rows = [
         format!(
-            "Auto-resolve workers: {}   (←→/Enter toggle, default ON — OFF = manual r only)",
+            "Auto-resolve workers: {}   (←→/Enter toggle, default OFF — OFF = manual r only)",
             if s.auto_resolve_enabled { "ON" } else { "OFF" }
         ),
         format!(
@@ -866,6 +932,46 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
+fn draw_cleanup_confirm(frame: &mut Frame, app: &App, size: Rect) {
+    let area = centered(size, 78, 60);
+    let width = area.width.saturating_sub(4) as usize;
+    let mut lines: Vec<Line> = vec![
+        Line::from(Span::styled(
+            format!(
+                "Remove {} orphan/stale Prloom worktree(s)?",
+                app.pending_cleanup.len()
+            ),
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+    ];
+    for p in app.pending_cleanup.iter().take(8) {
+        lines.push(Line::from(truncate(&p.display().to_string(), width)));
+    }
+    if app.pending_cleanup.len() > 8 {
+        lines.push(Line::from(format!(
+            "+{} more…",
+            app.pending_cleanup.len() - 8
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(
+        "Running workers' worktrees are never touched. Unfinished agent work in an orphan will be lost.",
+    ));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "y confirm · n/Esc cancel",
+        Style::default().add_modifier(Modifier::BOLD),
+    )));
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(styled_block(" Cleanup worktrees (C) "))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
 fn draw_help(frame: &mut Frame, size: Rect) {
     let area = centered(size, 78, 80);
     let text = "\
@@ -874,11 +980,16 @@ Prloom — @me PR tracker + OpenCode worker dispatcher
 Tabs: 1 Dashboard · 2 In Progress · 3 Logs · 4 Settings (←→ adjust in Settings)
 
 Dashboard: ↑↓/j/k select · Enter details · r manual Resolve (same gates as auto)
-           A toggle auto-resolve (global, persisted, default ON) · f/F5 refresh · o open PR
+           A toggle auto-resolve (global, persisted, default OFF) · f/F5 refresh · o open PR
            / search (number/title/branches) · 1..8 filter chips toggle, All clears
 In Progress: ↑↓ select · x cancel (queued: no round counted; running: counted, same-signature auto suppressed)
+           The Worktrees pane lists all Prloom worktrees: running / deleting / orphan / missing.
 Logs: ↑↓ scroll · p filter to selected PR · a show all
-Global: ? help · q quit
+Global: ? help · C cleanup · q quit
+Cleanup: C scans Prloom worktrees and asks y/n before removing orphans + stale registrations
+         (running workers excluded; unfinished agent work in an orphan is lost).
+Quit: q or Ctrl+C stops workers first — running workers are cancelled (OpenCode process tree
+      killed, outcome recorded), queued dropped; q again forces immediate exit.
 
 Actionable = conflict (mergeable=CONFLICTING) · failed completed checks on current head SHA
          · Request-Changes review on current head SHA · unresolved non-outdated review threads (not yours)

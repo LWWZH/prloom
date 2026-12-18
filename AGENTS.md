@@ -32,7 +32,7 @@ Windows); `tempfile = "3"` (0.3 does not compile here).
   revalidate → worker. Async tasks report via channels; never block
   the draw loop on IO.
 - **Auto-resolve toggle** (`Settings.auto_resolve_enabled`, persisted,
-  default ON; Dashboard `A` — uppercase avoids Logs' `a` and the
+  default OFF; Dashboard `A` — uppercase avoids Logs' `a` and the
   filter letters — or Settings row 0): plumbed via `DecideCtx` to
   all three `decide()` sites in `app.rs` (refresh, revalidation,
   manual). The gate sits in `decide()`'s Auto branch *after*
@@ -90,6 +90,20 @@ Windows); `tempfile = "3"` (0.3 does not compile here).
   URL derived from the chosen remote's transport style; never the
   base branch, never force-push. Success is judged by remote head
   SHA (`decide_outcome`), not the agent exit code.
+- **Shutdown & worktree cleanup:** quit only via `App::request_quit`
+  (`q` + Ctrl+C unified; never set `should_quit` directly) — running
+  workers get `cancel=true`, the queue is dropped, and the loop
+  waits for `Finished` events up to `SHUTDOWN_GRACE` (30s) before
+  tree-killing tracked PIDs (`WorkerInfo.pid`, recorded at
+  `RoundStarted`). The In Progress worktree pane is fed by a cached
+  async scan (`WorktreeScanMsg`, ~5s cadence + on-demand) merged
+  with live workers in `worktree_rows()` — never `read_dir`/git in
+  draw. Cleanup key is uppercase `C` (lowercase `c` = Dashboard
+  Conflict filter / In-Progress cancel alias); candidates are
+  `Orphan` + `RegisteredMissing` rows only — running and
+  pending-delete (`pending_deletes`, retired by the executor's
+  `WorktreeDeleted` event) paths are always excluded, and the
+  staged list is re-filtered at execute time.
 - **Startup UX:** no splash — the real dashboard renders from the
   first frame while preparation (deps → discover → recovery
   unregister → auth, as a spawned task reporting via `PrepMsg` with
@@ -106,9 +120,11 @@ Windows); `tempfile = "3"` (0.3 does not compile here).
 - Runtime state: `%LOCALAPPDATA%\Prloom\<host>\<owner>\<repo>\`
   (`state.json` atomic tmp+rename, `logs/`, `worktrees/`). Loading a
   corrupt state file must error into Logs, never panic.
-- **New persisted `Settings` fields need `#[serde(default = ...)]`**
-  matching `Default` (see `default_true` for `auto_resolve_enabled`):
-  a plain `bool` deserializes a missing field as `false`. And
+- **New persisted `Settings` fields need `#[serde(default)]` (or
+  `#[serde(default = ...)]`)** matching `Default` (for
+  `auto_resolve_enabled`, whose `Default` is `false`, plain
+  `#[serde(default)]` already gives `false` for a missing field; a
+  field defaulting to `true` needs a named fn returning `true`). And
   `SCHEMA_VERSION` is exact-match — bumping it makes every existing
   file fail to load (trackers/settings lost), so prefer serde
   defaults over a bump.

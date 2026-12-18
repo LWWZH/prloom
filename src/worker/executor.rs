@@ -30,7 +30,12 @@ pub enum WorkerEvent {
         pr_number: u64,
         source: DispatchSource,
         signature: String,
+        pid: Option<u32>,
     },
+    /// Background deletion of a finished worker's worktree directory
+    /// completed (or failed). Sent after `Finished` so the TUI can
+    /// retire its "deleting…" worktree row without delaying settlement.
+    WorktreeDeleted { path: PathBuf, ok: bool },
     Finished {
         worker_id: String,
         pr_number: u64,
@@ -62,12 +67,28 @@ type Tail = Arc<Mutex<Vec<String>>>;
 /// Unregister the worktree synchronously; delete its (possibly huge)
 /// directory tree in the background so worker finalization — and
 /// therefore the tracker's Settling record — is never delayed by
-/// filesystem deletion of tens of thousands of files.
-async fn cleanup_async(runner: &dyn CommandRunner, repo_root: &Path, dest: &Path) {
+/// filesystem deletion of tens of thousands of files. The background
+/// task reports completion via `WorktreeDeleted` so the TUI's
+/// worktree pane can retire its "deleting…" row (or flag the leftover
+/// orphan when deletion fails).
+async fn cleanup_async(
+    runner: &dyn CommandRunner,
+    repo_root: &Path,
+    dest: &Path,
+    events: UnboundedSender<WorkerEvent>,
+) {
     worktree::unregister_worktree(runner, repo_root, dest).await;
     let dest = dest.to_path_buf();
     tokio::spawn(async move {
-        let _ = tokio::task::spawn_blocking(move || worktree::delete_worktree_dir(&dest)).await;
+        let ok = matches!(
+            tokio::task::spawn_blocking({
+                let dest = dest.clone();
+                move || worktree::delete_worktree_dir(&dest)
+            })
+            .await,
+            Ok(Ok(()))
+        );
+        let _ = events.send(WorkerEvent::WorktreeDeleted { path: dest, ok });
     });
 }
 
@@ -144,6 +165,25 @@ pub async fn run_worker(
         &format!("prompt: {}", build_prompt(pr_number, &job.evaluation)),
     );
 
+    // Cancelled before any worktree exists (e.g. user quit while the
+    // worker was still queued in PreparingWorktree): the round never
+    // counts because OpenCode never spawned.
+    if cancel.load(Ordering::SeqCst) {
+        log(
+            true,
+            format!(
+                "worker for PR #{pr_number} cancelled before OpenCode start (round not counted)"
+            ),
+        );
+        finish(
+            WorkerOutcome::InfraFailed {
+                message: "cancelled before OpenCode start".into(),
+            },
+            None,
+        );
+        return;
+    }
+
     if let Err(e) = worktree::create_worktree(
         runner.as_ref(),
         &job.repo_root,
@@ -158,7 +198,13 @@ pub async fn run_worker(
             true,
             format!("worktree creation failed for PR #{pr_number}: {e} (round not counted)"),
         );
-        cleanup_async(runner.as_ref(), &job.repo_root, &job.worktree_path).await;
+        cleanup_async(
+            runner.as_ref(),
+            &job.repo_root,
+            &job.worktree_path,
+            events.clone(),
+        )
+        .await;
         finish(
             WorkerOutcome::InfraFailed {
                 message: e.to_string(),
@@ -172,6 +218,31 @@ pub async fn run_worker(
         warn: false,
         message: format!("worktree ready: {}", job.worktree_path.display()),
     });
+
+    // Cancelled while the worktree was being created: remove it and
+    // finish uncounted rather than spawning OpenCode just to kill it.
+    if cancel.load(Ordering::SeqCst) {
+        log(
+            true,
+            format!(
+                "worker for PR #{pr_number} cancelled before OpenCode start (round not counted)"
+            ),
+        );
+        cleanup_async(
+            runner.as_ref(),
+            &job.repo_root,
+            &job.worktree_path,
+            events.clone(),
+        )
+        .await;
+        finish(
+            WorkerOutcome::InfraFailed {
+                message: "cancelled before OpenCode start".into(),
+            },
+            None,
+        );
+        return;
+    }
 
     send(WorkerEvent::Status {
         worker_id: wid.clone(),
@@ -195,7 +266,13 @@ pub async fn run_worker(
                 true,
                 format!("OpenCode failed to start for PR #{pr_number}: {e} (round not counted)"),
             );
-            cleanup_async(runner.as_ref(), &job.repo_root, &job.worktree_path).await;
+            cleanup_async(
+                runner.as_ref(),
+                &job.repo_root,
+                &job.worktree_path,
+                events.clone(),
+            )
+            .await;
             finish(
                 WorkerOutcome::InfraFailed {
                     message: e.to_string(),
@@ -211,6 +288,7 @@ pub async fn run_worker(
         pr_number,
         source: job.source,
         signature: job.signature.clone(),
+        pid: if pid == 0 { None } else { Some(pid) },
     });
     send(WorkerEvent::Status {
         worker_id: wid.clone(),
@@ -271,8 +349,17 @@ pub async fn run_worker(
             }
         }
     }
-    for p in pumps {
-        let _ = p.await;
+    // Bounded: a grandchild that survived the tree-kill while holding
+    // the stdout/stderr pipe open must not hang finalization (and
+    // therefore app shutdown) forever.
+    for mut p in pumps {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), &mut p).await {
+            Ok(_) => {}
+            Err(_) => {
+                p.abort();
+                let _ = p.await;
+            }
+        }
     }
 
     send(WorkerEvent::Status {
@@ -329,7 +416,13 @@ pub async fn run_worker(
         ),
     );
 
-    cleanup_async(runner.as_ref(), &job.repo_root, &job.worktree_path).await;
+    cleanup_async(
+        runner.as_ref(),
+        &job.repo_root,
+        &job.worktree_path,
+        events.clone(),
+    )
+    .await;
     log(
         false,
         format!("worktree for PR #{pr_number} unregistered; directory deletion runs in background"),

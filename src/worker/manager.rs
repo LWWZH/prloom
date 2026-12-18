@@ -69,6 +69,10 @@ pub struct WorkerInfo {
     pub tail: Arc<Mutex<Vec<String>>>,
     pub cancel: Arc<AtomicBool>,
     pub round_label: String,
+    /// PID of the spawned OpenCode process, once known. Used by the
+    /// shutdown force path to tree-kill stragglers whose executor task
+    /// has not reported `Finished` within the grace period.
+    pub pid: Option<u32>,
 }
 
 impl WorkerInfo {
