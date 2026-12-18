@@ -1,0 +1,621 @@
+//! Tracking engine: episode/round accounting, dispatch gates, the
+//! post-push settlement gate and review carry-over handling.
+//!
+//! Everything here is a pure state transition over
+//! `(TrackerState, PullRequestSnapshot, Evaluation, now)` so the whole
+//! spec §7–§9 surface can be tested without GitHub or OpenCode.
+
+use crate::domain::*;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Phase {
+    /// Normal tracking, no settlement in progress.
+    Active,
+    /// A worker pushed; waiting for checks terminal + mergeable known.
+    Settling,
+    /// Old Request-Changes carried over to a new head; episode continues.
+    WaitingReReview,
+    /// Settled clean: episode ended, waiting for merge.
+    WaitingMerge,
+    /// Auto budget exhausted; manual extras still possible.
+    Exhausted,
+    Merged,
+    Closed,
+}
+
+impl Phase {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Phase::Active => "Active",
+            Phase::Settling => "Settling",
+            Phase::WaitingReReview => "Waiting ReReview",
+            Phase::WaitingMerge => "Waiting Merge",
+            Phase::Exhausted => "Exhausted",
+            Phase::Merged => "Merged",
+            Phase::Closed => "Closed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DispatchSource {
+    Auto,
+    Manual,
+}
+
+impl DispatchSource {
+    pub fn label(&self) -> &'static str {
+        match self {
+            DispatchSource::Auto => "auto",
+            DispatchSource::Manual => "manual",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrackerState {
+    pub number: u64,
+    pub episode: u64,
+    pub auto_rounds_used: u32,
+    pub manual_extra_rounds: u32,
+    pub last_signature: Option<String>,
+    /// True when the last dispatch on `last_signature` ended without the
+    /// remote moving (no-change / crash / cancel / push-reject): the same
+    /// signature must never auto-redispatch (spec §9.5).
+    pub suppress_signature: bool,
+    pub last_dispatch_sha: Option<String>,
+    pub last_dispatch_reasons: Vec<String>,
+    pub last_stop_reason: Option<String>,
+    pub settling_started_at: Option<DateTime<Utc>>,
+    pub settling_new_sha: Option<String>,
+    pub phase: Phase,
+    pub episode_ended: bool,
+}
+
+impl TrackerState {
+    pub fn new(number: u64) -> Self {
+        Self {
+            number,
+            episode: 1,
+            auto_rounds_used: 0,
+            manual_extra_rounds: 0,
+            last_signature: None,
+            suppress_signature: false,
+            last_dispatch_sha: None,
+            last_dispatch_reasons: vec![],
+            last_stop_reason: None,
+            settling_started_at: None,
+            settling_new_sha: None,
+            phase: Phase::Active,
+            episode_ended: false,
+        }
+    }
+
+    pub fn is_settling(&self) -> bool {
+        self.phase == Phase::Settling
+    }
+
+    pub fn settling_timed_out(&self, now: DateTime<Utc>, timeout_minutes: u64) -> bool {
+        match (self.phase == Phase::Settling, self.settling_started_at) {
+            (true, Some(start)) => {
+                now.signed_duration_since(start).num_minutes() >= timeout_minutes as i64
+            }
+            _ => false,
+        }
+    }
+
+    fn start_new_episode(&mut self) {
+        self.episode += 1;
+        self.auto_rounds_used = 0;
+        self.manual_extra_rounds = 0;
+        self.suppress_signature = false;
+        self.last_signature = None;
+        self.episode_ended = false;
+        self.phase = Phase::Active;
+        self.last_stop_reason = None;
+    }
+
+    fn end_episode(&mut self) {
+        self.episode_ended = true;
+        self.phase = Phase::WaitingMerge;
+        self.last_stop_reason = Some("waiting merge: episode complete".into());
+    }
+
+    /// Record that OpenCode actually started (spec §9.4): only now does a
+    /// round count. The first manual dispatch of an episode consumes auto
+    /// budget; manual dispatches beyond the budget are counted separately
+    /// and never restore it.
+    pub fn record_round_started(
+        &mut self,
+        source: DispatchSource,
+        signature: String,
+        sha: &str,
+        reasons: &[ActionableReason],
+        auto_limit: u32,
+    ) {
+        self.last_signature = Some(signature);
+        self.last_dispatch_sha = Some(sha.to_string());
+        self.last_dispatch_reasons = reasons.iter().map(|r| r.key()).collect();
+        self.suppress_signature = false;
+        self.last_stop_reason = None;
+        match source {
+            DispatchSource::Auto => self.auto_rounds_used += 1,
+            DispatchSource::Manual => {
+                if self.auto_rounds_used < auto_limit {
+                    self.auto_rounds_used += 1;
+                } else {
+                    self.manual_extra_rounds += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Outcome of a finished worker, judged by actual remote state (spec §10.8),
+/// not by the OpenCode exit code alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerOutcome {
+    /// Remote head moved since dispatch -> enter settlement.
+    PushedNewSha { remote_sha: String },
+    /// Worker exited without any remote change.
+    NoChanges,
+    /// Worker exited non-zero / crashed without pushing.
+    CrashedNoPush,
+    /// Cancelled before anything reached the remote.
+    CancelledNoPush,
+    /// Cancelled after the change had already reached the remote.
+    CancelledAfterPush { remote_sha: String },
+    /// Push refused (typically because the remote moved externally).
+    PushRejected { remote_sha: Option<String> },
+    /// Infrastructure failure before OpenCode started; never counted.
+    InfraFailed { message: String },
+}
+
+impl WorkerOutcome {
+    pub fn stop_reason(&self) -> String {
+        match self {
+            WorkerOutcome::PushedNewSha { .. } => "pushed; settling".into(),
+            WorkerOutcome::NoChanges => {
+                "no changes pushed; same-signature auto redispatch suppressed".into()
+            }
+            WorkerOutcome::CrashedNoPush => {
+                "worker crashed without pushing; same-signature suppressed".into()
+            }
+            WorkerOutcome::CancelledNoPush => {
+                "cancelled before push; same-signature suppressed".into()
+            }
+            WorkerOutcome::CancelledAfterPush { .. } => "cancelled after push; settling".into(),
+            WorkerOutcome::PushRejected { .. } => {
+                "push rejected; will re-evaluate latest remote head".into()
+            }
+            WorkerOutcome::InfraFailed { message } => {
+                format!("infrastructure failure (not counted): {message}")
+            }
+        }
+    }
+}
+
+pub fn record_outcome(tracker: &mut TrackerState, outcome: &WorkerOutcome, now: DateTime<Utc>) {
+    tracker.last_stop_reason = Some(outcome.stop_reason());
+    match outcome {
+        WorkerOutcome::PushedNewSha { remote_sha }
+        | WorkerOutcome::CancelledAfterPush { remote_sha } => {
+            tracker.phase = Phase::Settling;
+            tracker.settling_started_at = Some(now);
+            tracker.settling_new_sha = Some(remote_sha.clone());
+            tracker.suppress_signature = false;
+        }
+        WorkerOutcome::NoChanges
+        | WorkerOutcome::CrashedNoPush
+        | WorkerOutcome::CancelledNoPush
+        | WorkerOutcome::PushRejected { .. } => {
+            tracker.suppress_signature = true;
+            if tracker.phase == Phase::Settling {
+                tracker.phase = Phase::Active;
+            }
+        }
+        WorkerOutcome::InfraFailed { .. } => {
+            // Not counted, not suppressed: next successful poll may retry.
+            tracker.suppress_signature = false;
+        }
+    }
+}
+
+/// The settlement gate (spec §8.2): every check on the new head terminal
+/// AND mergeable no longer UNKNOWN. Nothing bypasses this gate.
+pub fn settlement_gate_open(pr: &PullRequestSnapshot) -> bool {
+    pr.all_current_checks_terminal() && pr.mergeable != Mergeable::Unknown
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    Dispatch,
+    Wait(String),
+}
+
+#[allow(dead_code)] // `now` is carried for callers/logging symmetry with timeout checks.
+pub struct DecideCtx {
+    pub me: String,
+    /// True only when the snapshot comes from a fresh, successful fetch
+    /// for this PR (spec §7/§14). Stale state never dispatches.
+    pub fresh: bool,
+    pub has_active_worker: bool,
+    pub auto_limit: u32,
+    pub now: DateTime<Utc>,
+}
+
+/// The single dispatch gate. Mutates episode/phase bookkeeping
+/// (settlement completion, episode end/start, exhaustion) as a side
+/// effect of evaluation, then answers dispatch-or-wait for `source`.
+pub fn decide(
+    tracker: &mut TrackerState,
+    pr: &PullRequestSnapshot,
+    ev: &Evaluation,
+    ctx: &DecideCtx,
+    source: DispatchSource,
+) -> Decision {
+    // Terminal PR states stop everything immediately (spec §7.1).
+    match pr.state {
+        PrState::Merged => {
+            tracker.phase = Phase::Merged;
+            tracker.episode_ended = true;
+            return Decision::Wait("merged".into());
+        }
+        PrState::Closed => {
+            tracker.phase = Phase::Closed;
+            tracker.episode_ended = true;
+            return Decision::Wait("closed".into());
+        }
+        PrState::Open => {}
+    }
+
+    // Post-push settlement gate: absolute, for auto and manual alike.
+    if tracker.is_settling() {
+        if settlement_gate_open(pr) {
+            tracker.settling_started_at = None;
+            tracker.settling_new_sha = None;
+            tracker.phase = Phase::Active;
+        } else {
+            return Decision::Wait(
+                "settling: waiting for checks terminal and mergeable != UNKNOWN".into(),
+            );
+        }
+    }
+
+    if !ev.is_actionable() {
+        let settled_clean = pr.all_current_checks_terminal()
+            && pr.mergeable == Mergeable::Mergeable
+            && !ev.carry_over;
+        if settled_clean {
+            if !tracker.episode_ended {
+                tracker.end_episode();
+            }
+            return Decision::Wait("waiting merge".into());
+        }
+        if ev.carry_over {
+            // Waiting ReReview does NOT end the episode or reset budget.
+            tracker.phase = Phase::WaitingReReview;
+            return Decision::Wait("waiting re-review (carry-over)".into());
+        }
+        if tracker.phase == Phase::WaitingMerge {
+            tracker.phase = Phase::Active;
+        }
+        return Decision::Wait("no actionable reasons".into());
+    }
+
+    // Actionable from here on.
+    if tracker.episode_ended {
+        tracker.start_new_episode();
+    }
+    if tracker.phase == Phase::WaitingReReview || tracker.phase == Phase::WaitingMerge {
+        tracker.phase = Phase::Active;
+    }
+
+    // Hard gates shared by auto and manual (spec §7 conditions 1–8).
+    if pr.author != ctx.me {
+        return Decision::Wait("not authored by @me".into());
+    }
+    if !pr.details_ok {
+        return Decision::Wait("per-PR details unavailable".into());
+    }
+    if !ctx.fresh {
+        return Decision::Wait("stale GitHub state".into());
+    }
+    if !pr.head_can_push || pr.head_owner.is_none() || pr.head_repo.is_none() {
+        tracker.last_stop_reason = Some("head repository is not writable".into());
+        return Decision::Wait("head repository is not writable".into());
+    }
+    if ctx.has_active_worker {
+        return Decision::Wait("a worker is already active for this PR".into());
+    }
+
+    if source == DispatchSource::Auto {
+        if tracker.auto_rounds_used >= ctx.auto_limit {
+            tracker.phase = Phase::Exhausted;
+            tracker.last_stop_reason = Some(format!(
+                "auto round budget exhausted ({}/{})",
+                tracker.auto_rounds_used, ctx.auto_limit
+            ));
+            return Decision::Wait("auto round budget exhausted".into());
+        }
+        let sig = dispatch_signature(&pr.head_sha, &ev.reasons);
+        if tracker.suppress_signature && tracker.last_signature.as_deref() == Some(sig.as_str()) {
+            return Decision::Wait("duplicate dispatch signature suppressed".into());
+        }
+    }
+    Decision::Dispatch
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::test_support::*;
+
+    fn ctx(now: DateTime<Utc>) -> DecideCtx {
+        DecideCtx {
+            me: "me".into(),
+            fresh: true,
+            has_active_worker: false,
+            auto_limit: 3,
+            now,
+        }
+    }
+
+    fn failing_pr() -> PullRequestSnapshot {
+        let mut pr = base_pr();
+        pr.checks.push(check(
+            "ci",
+            "aaa111",
+            CheckStatus::Completed,
+            Conclusion::Failure,
+        ));
+        pr
+    }
+
+    #[test]
+    fn first_manual_consumes_auto_budget() {
+        let mut t = TrackerState::new(42);
+        let pr = failing_pr();
+        let ev = evaluate(&pr, "me");
+        let sig = dispatch_signature(&pr.head_sha, &ev.reasons);
+        t.record_round_started(DispatchSource::Manual, sig, &pr.head_sha, &ev.reasons, 3);
+        assert_eq!(t.auto_rounds_used, 1);
+        assert_eq!(t.manual_extra_rounds, 0);
+    }
+
+    #[test]
+    fn manual_beyond_budget_counts_separately_and_never_restores() {
+        let mut t = TrackerState::new(42);
+        t.auto_rounds_used = 3;
+        let pr = failing_pr();
+        let ev = evaluate(&pr, "me");
+        let sig = dispatch_signature(&pr.head_sha, &ev.reasons);
+        t.record_round_started(DispatchSource::Manual, sig, &pr.head_sha, &ev.reasons, 3);
+        assert_eq!(t.auto_rounds_used, 3);
+        assert_eq!(t.manual_extra_rounds, 1);
+    }
+
+    #[test]
+    fn third_auto_round_then_exhausted() {
+        let pr = failing_pr();
+        let ev = evaluate(&pr, "me");
+        let now = Utc::now();
+        let mut t = TrackerState::new(42);
+        for i in 1..=3 {
+            assert_eq!(
+                decide(&mut t, &pr, &ev, &ctx(now), DispatchSource::Auto),
+                Decision::Dispatch,
+                "round {i}"
+            );
+            let sig = dispatch_signature(&pr.head_sha, &ev.reasons);
+            t.record_round_started(DispatchSource::Auto, sig, &pr.head_sha, &ev.reasons, 3);
+            t.suppress_signature = false;
+        }
+        assert!(matches!(
+            decide(&mut t, &pr, &ev, &ctx(now), DispatchSource::Auto),
+            Decision::Wait(_)
+        ));
+        assert_eq!(t.phase, Phase::Exhausted);
+        // Manual still allowed through every other gate.
+        assert_eq!(
+            decide(&mut t, &pr, &ev, &ctx(now), DispatchSource::Manual),
+            Decision::Dispatch
+        );
+    }
+
+    #[test]
+    fn settling_blocks_until_gate_opens() {
+        let now = Utc::now();
+        let mut t = TrackerState::new(42);
+        let mut pr = failing_pr();
+        pr.head_sha = "bbb222".into();
+        pr.checks[0].head_sha = "bbb222".into();
+        t.phase = Phase::Settling;
+        t.settling_started_at = Some(now);
+        // Checks still pending on new head.
+        pr.checks[0].status = CheckStatus::NotCompleted;
+        pr.checks[0].conclusion = Conclusion::Unknown;
+        let ev = evaluate(&pr, "me");
+        assert!(matches!(
+            decide(&mut t, &pr, &ev, &ctx(now), DispatchSource::Auto),
+            Decision::Wait(_)
+        ));
+        // Mergeable UNKNOWN also blocks even with terminal checks.
+        pr.checks[0].status = CheckStatus::Completed;
+        pr.checks[0].conclusion = Conclusion::Failure;
+        pr.mergeable = Mergeable::Unknown;
+        let ev = evaluate(&pr, "me");
+        assert!(ev.is_actionable());
+        assert!(matches!(
+            decide(&mut t, &pr, &ev, &ctx(now), DispatchSource::Manual),
+            Decision::Wait(_)
+        ));
+        // Gate opens -> actionable again.
+        pr.mergeable = Mergeable::Mergeable;
+        let ev = evaluate(&pr, "me");
+        assert_eq!(
+            decide(&mut t, &pr, &ev, &ctx(now), DispatchSource::Auto),
+            Decision::Dispatch
+        );
+        assert!(!t.is_settling());
+    }
+
+    #[test]
+    fn settling_timeout_only_warns_never_dispatches() {
+        let now = Utc::now();
+        let mut t = TrackerState::new(42);
+        t.phase = Phase::Settling;
+        t.settling_started_at = Some(now - chrono::Duration::minutes(45));
+        assert!(t.settling_timed_out(now, 30));
+        let mut pr = failing_pr();
+        pr.checks[0].status = CheckStatus::NotCompleted;
+        let ev = evaluate(&pr, "me");
+        assert!(matches!(
+            decide(&mut t, &pr, &ev, &ctx(now), DispatchSource::Auto),
+            Decision::Wait(_)
+        ));
+    }
+
+    #[test]
+    fn carry_over_waits_rereview_and_keeps_episode() {
+        let now = Utc::now();
+        let mut t = TrackerState::new(42);
+        t.auto_rounds_used = 1;
+        let mut pr = base_pr();
+        pr.review_decision = ReviewDecision::ChangesRequested;
+        pr.reviews
+            .push(review("rev", "CHANGES_REQUESTED", "old999"));
+        let ev = evaluate(&pr, "me");
+        assert!(matches!(
+            decide(&mut t, &pr, &ev, &ctx(now), DispatchSource::Auto),
+            Decision::Wait(_)
+        ));
+        assert_eq!(t.phase, Phase::WaitingReReview);
+        assert_eq!(t.episode, 1);
+        assert_eq!(t.auto_rounds_used, 1);
+        assert!(!t.episode_ended);
+    }
+
+    #[test]
+    fn new_review_on_new_head_reuses_episode_budget() {
+        let now = Utc::now();
+        let mut t = TrackerState::new(42);
+        t.auto_rounds_used = 1;
+        t.phase = Phase::WaitingReReview;
+        let mut pr = base_pr();
+        pr.head_sha = "bbb222".into();
+        pr.review_decision = ReviewDecision::ChangesRequested;
+        pr.reviews
+            .push(review("rev", "CHANGES_REQUESTED", "bbb222"));
+        let ev = evaluate(&pr, "me");
+        assert_eq!(
+            decide(&mut t, &pr, &ev, &ctx(now), DispatchSource::Auto),
+            Decision::Dispatch
+        );
+        assert_eq!(t.episode, 1);
+        assert_eq!(t.auto_rounds_used, 1);
+    }
+
+    #[test]
+    fn waiting_merge_ends_episode_then_new_problem_starts_fresh() {
+        let now = Utc::now();
+        let mut t = TrackerState::new(42);
+        t.auto_rounds_used = 3;
+        let pr = base_pr(); // clean, mergeable, no checks
+        let ev = evaluate(&pr, "me");
+        assert!(matches!(
+            decide(&mut t, &pr, &ev, &ctx(now), DispatchSource::Auto),
+            Decision::Wait(_)
+        ));
+        assert_eq!(t.phase, Phase::WaitingMerge);
+        assert!(t.episode_ended);
+        // New external problem -> new episode, budget reset.
+        let pr2 = failing_pr();
+        let ev2 = evaluate(&pr2, "me");
+        assert_eq!(
+            decide(&mut t, &pr2, &ev2, &ctx(now), DispatchSource::Auto),
+            Decision::Dispatch
+        );
+        assert_eq!(t.episode, 2);
+        assert_eq!(t.auto_rounds_used, 0);
+    }
+
+    #[test]
+    fn no_change_suppresses_same_signature_but_manual_allowed() {
+        let now = Utc::now();
+        let pr = failing_pr();
+        let ev = evaluate(&pr, "me");
+        let mut t = TrackerState::new(42);
+        assert_eq!(
+            decide(&mut t, &pr, &ev, &ctx(now), DispatchSource::Auto),
+            Decision::Dispatch
+        );
+        let sig = dispatch_signature(&pr.head_sha, &ev.reasons);
+        t.record_round_started(DispatchSource::Auto, sig, &pr.head_sha, &ev.reasons, 3);
+        record_outcome(&mut t, &WorkerOutcome::NoChanges, now);
+        assert!(matches!(
+            decide(&mut t, &pr, &ev, &ctx(now), DispatchSource::Auto),
+            Decision::Wait(_)
+        ));
+        assert_eq!(
+            decide(&mut t, &pr, &ev, &ctx(now), DispatchSource::Manual),
+            Decision::Dispatch
+        );
+    }
+
+    #[test]
+    fn new_sha_after_push_uses_new_signature() {
+        let now = Utc::now();
+        let mut t = TrackerState::new(42);
+        let pr = failing_pr();
+        let ev = evaluate(&pr, "me");
+        let sig = dispatch_signature(&pr.head_sha, &ev.reasons);
+        t.record_round_started(DispatchSource::Auto, sig, &pr.head_sha, &ev.reasons, 3);
+        record_outcome(
+            &mut t,
+            &WorkerOutcome::PushedNewSha {
+                remote_sha: "ccc333".into(),
+            },
+            now,
+        );
+        assert_eq!(t.phase, Phase::Settling);
+        // New head with a fresh failure, gate open (checks terminal).
+        let mut pr2 = failing_pr();
+        pr2.head_sha = "ccc333".into();
+        pr2.checks[0].head_sha = "ccc333".into();
+        let ev2 = evaluate(&pr2, "me");
+        assert_eq!(
+            decide(&mut t, &pr2, &ev2, &ctx(now), DispatchSource::Auto),
+            Decision::Dispatch
+        );
+    }
+
+    #[test]
+    fn stale_state_blocks_everything() {
+        let now = Utc::now();
+        let pr = failing_pr();
+        let ev = evaluate(&pr, "me");
+        let mut t = TrackerState::new(42);
+        let mut c = ctx(now);
+        c.fresh = false;
+        assert!(matches!(
+            decide(&mut t, &pr, &ev, &c, DispatchSource::Manual),
+            Decision::Wait(_)
+        ));
+    }
+
+    #[test]
+    fn unwritable_head_blocks_everything() {
+        let now = Utc::now();
+        let mut pr = failing_pr();
+        pr.head_can_push = false;
+        let ev = evaluate(&pr, "me");
+        let mut t = TrackerState::new(42);
+        assert!(matches!(
+            decide(&mut t, &pr, &ev, &ctx(now), DispatchSource::Manual),
+            Decision::Wait(_)
+        ));
+    }
+}

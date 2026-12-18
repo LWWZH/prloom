@@ -1,0 +1,25 @@
+[package]
+name = "prloom"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+description = "Track your own open GitHub PRs and dispatch isolated OpenCode workers to fix actionable problems."
+license = "MIT"
+
+[dependencies]
+ratatui = "0.29"
+crossterm = { version = "0.28", features = ["event-stream"] }
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde", "clock"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = true

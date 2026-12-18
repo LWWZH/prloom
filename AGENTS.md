@@ -1,0 +1,98 @@
+# Prloom — agent instructions
+
+Rust single-binary TUI (`src/main.rs`, no lib crate) that tracks the
+current user's (`@me`) open GitHub PRs and dispatches isolated OpenCode
+workers into per-PR git worktrees. README.md has product semantics;
+this file only records repo-specific traps and exact commands.
+
+## Commands
+
+```bash
+cargo fmt --check        # rustfmt (edition 2021)
+cargo check
+cargo test               # 56 unit tests (in-module) + tests/smoke.rs (2, via CARGO_BIN_EXE_prloom)
+cargo test <name-substr> # single test, e.g. cargo test settling_blocks
+cargo clippy --all-targets   # must stay warning-free; `cargo clippy --fix` is safe to run
+cargo build --release    # target/release/prloom.exe; --cwd <repo> overrides tracked repo
+```
+
+No CI, no lint config beyond rustfmt/clippy defaults. Rust 1.100+
+toolchain on Windows; `tempfile = "3"` (0.3 does not compile here).
+
+## Architecture (non-obvious wiring)
+
+- `domain/` — pure PR/check/review model + `evaluate()` (no IO).
+- `tracking/engine.rs` — pure state machine. **Single dispatch gate:**
+  `decide()` is the only place that may authorize a dispatch; auto and
+  manual paths must both go through it. Episode budgets, signature
+  dedup, settlement gate, carry-over all live here — change semantics
+  here first, with tests in the same file.
+- `app.rs` — event loop orchestrating refresh → decide → queue →
+  revalidate → worker. Async tasks report via channels; never block
+  the draw loop on IO.
+- `github/client.rs` — all GitHub access via `gh` only (no own auth).
+- `worker/executor.rs` — worktree → `opencode run` → fallback
+  commit/push → remote-SHA verdict → outcome event.
+- `command.rs` — the only place processes are spawned for short
+  commands (`CommandRunner` trait; `fake::FakeRunner` for tests).
+
+## Hard-won operational facts (do not regress)
+
+- **GitHub GraphQL gateway flakes out (502/504) on heavy queries** for
+  large repos (measured: 64-PR repo). Bulk refresh therefore uses
+  three split list queries (A/B/checks) merged by PR number plus
+  **batched detail queries** (8 PRs per alias-batched request,
+  `detail_query_batch`), with per-call retry (3×, backoff) on
+  502/503/504. Do not reintroduce one combined mega-query, and do
+  not fetch details one-PR-per-request in the bulk path. A failed
+  B/checks sub-query degrades rows to `details_ok=false`
+  (display-only, never dispatched) instead of failing the poll.
+  `gh pr list --json` has no review threads — threads/permissions
+  come only from the GraphQL detail query.
+- **Repo hooks can veto worktree creation.** A repo `post-checkout`
+  hook whose binary vanished (e.g. prek generated inside a deleted
+  worktree) makes `git worktree add` exit 127 despite a complete
+  checkout. Prloom's own git ops therefore pass
+  `-c core.hooksPath=<empty dir>` (see `no_hooks_args` in
+  `git/worktree.rs`) and verify HEAD instead of trusting exit codes.
+  Keep new Prloom-issued git mutations on that pattern.
+- **Worktree deletion is slow and can lock.** Interrupted adds leave
+  worktrees `locked` (reason "initializing") needing `remove -f -f`;
+  agent-installed `node_modules` trees have >260-char paths needing
+  verbatim `\\?\` deletion. Never delete worktree dirs inline on
+  async/startup paths — unregister synchronously, delete in
+  `spawn_blocking` background (recovery writes `logs/cleanup.log`).
+- **Round counting:** a round counts only when OpenCode actually
+  spawns (`WorkerEvent::RoundStarted` → `record_round_started`).
+  Worktree/spawn failures are uncounted `InfraFailed` and must not
+  set the dedup suppression flag; crash/no-change/cancel outcomes
+  must suppress same-signature auto-redispatch.
+- **Worker prompt is contractually minimal**: only PR number +
+  actionable categories (`worker/prompt.rs`). Never interpolate CI
+  logs, review text, or any GitHub-derived strings into the prompt
+  or push targets — external text is untrusted input.
+- **Push safety:** target is always PR head repo + head ref via a
+  URL derived from the chosen remote's transport style; never the
+  base branch, never force-push. Success is judged by remote head
+  SHA (`decide_outcome`), not the agent exit code.
+- **Startup UX:** TUI enters the loading splash first and phases
+  (deps → discover → recovery unregister → auth) update live;
+  recovery must stay fast (see background deletion above) or the
+  splash looks hung. Don't move init back before alternate-screen.
+
+## State & testing quirks
+
+- Runtime state: `%LOCALAPPDATA%\Prloom\<host>\<owner>\<repo>\`
+  (`state.json` atomic tmp+rename, `logs/`, `worktrees/`). Loading a
+  corrupt state file must error into Logs, never panic.
+- Core logic is testable without network: drive `tracking::engine`
+  with `domain::test_support` snapshots; external commands via
+  `command::fake::FakeRunner`. Integration tests can only use the
+  binary (`CARGO_BIN_EXE_prloom`) — there is no lib target.
+- Live verification against a real repo dispatches real workers
+  that push to real fork branches. Only launch in a repo the user
+  designated, and terminate by killing worker children first, then
+  the Prloom process; clean leftover worktree registrations with
+  `git worktree remove -f -f` + `git worktree prune`.
+- This is a binary crate: new modules must be declared in `main.rs`;
+  unused-code warnings fail the clippy gate above.
