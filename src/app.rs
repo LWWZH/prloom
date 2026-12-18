@@ -534,6 +534,7 @@ impl App {
                             fresh: true,
                             has_active_worker: has_worker,
                             auto_limit: self.settings.auto_round_limit,
+                            auto_resolve_enabled: self.settings.auto_resolve_enabled,
                             now,
                         };
                         let before_phase = format!("{:?}", tracker.phase);
@@ -659,6 +660,7 @@ impl App {
                     .iter()
                     .any(|w| w.pr_number == snapshot.number && w.status.is_running()),
                 auto_limit: self.settings.auto_round_limit,
+                auto_resolve_enabled: self.settings.auto_resolve_enabled,
                 now: Utc::now(),
             };
             let tracker = self
@@ -902,6 +904,7 @@ impl App {
             fresh: true,
             has_active_worker: self.has_active_worker(pr.number),
             auto_limit: self.settings.auto_round_limit,
+            auto_resolve_enabled: self.settings.auto_resolve_enabled,
             now: Utc::now(),
         };
         let tracker = self
@@ -949,17 +952,57 @@ impl App {
         }
     }
 
-    fn adjust_setting(&mut self, delta: i64, reval_tx: &mpsc::UnboundedSender<RevalMsg>) {
+    /// Flip the global auto-resolve switch. Running workers finish;
+    /// queued auto workers are dropped (not counted) when their
+    /// revalidation re-runs `decide` with the new setting; manual
+    /// dispatch is unaffected. Persisted like every other setting.
+    fn toggle_auto_resolve(
+        &mut self,
+        reval_tx: &mpsc::UnboundedSender<RevalMsg>,
+        refresh_tx: &mpsc::UnboundedSender<RefreshMsg>,
+    ) {
+        self.settings.auto_resolve_enabled = !self.settings.auto_resolve_enabled;
+        self.settings.sanitize();
+        self.save_state();
+        if self.settings.auto_resolve_enabled {
+            self.log_info(
+                None,
+                "auto-resolve ON: automatic dispatch resumed (episode budgets/dedup unchanged)",
+            );
+            self.status_message = Some("AUTO ON — automatic dispatch resumed".into());
+            self.spawn_refresh(refresh_tx);
+        } else {
+            self.log_info(
+                None,
+                "auto-resolve OFF: no new automatic dispatch; running workers finish, queued auto workers will be dropped at revalidation (not counted), manual r still works",
+            );
+            self.status_message = Some("AUTO OFF — manual only (r still works)".into());
+        }
+        self.spawn_revalidations(reval_tx);
+    }
+
+    fn adjust_setting(
+        &mut self,
+        delta: i64,
+        reval_tx: &mpsc::UnboundedSender<RevalMsg>,
+        refresh_tx: &mpsc::UnboundedSender<RefreshMsg>,
+    ) {
         match self.settings_selected {
             0 => {
+                // Bool row: either arrow flips; direction is meaningless.
+                let _ = delta;
+                self.toggle_auto_resolve(reval_tx, refresh_tx);
+                return;
+            }
+            1 => {
                 let v = self.settings.worker_concurrency as i64 + delta;
                 self.settings.worker_concurrency = v.clamp(1, 16) as usize;
             }
-            1 => {
+            2 => {
                 let v = self.settings.auto_round_limit as i64 + delta;
                 self.settings.auto_round_limit = v.clamp(0, 20) as u32;
             }
-            2 => {
+            3 => {
                 let v = self.settings.poll_interval_seconds as i64 + delta * 5;
                 self.settings.poll_interval_seconds = v.clamp(5, 3600) as u64;
                 self.next_poll = tokio::time::Instant::now()
@@ -975,7 +1018,12 @@ impl App {
         self.log_info(
             None,
             format!(
-                "settings updated: concurrency={} auto_limit={} poll={}s settlement_timeout={}m",
+                "settings updated: auto_resolve={} concurrency={} auto_limit={} poll={}s settlement_timeout={}m",
+                if self.settings.auto_resolve_enabled {
+                    "on"
+                } else {
+                    "off"
+                },
                 self.settings.worker_concurrency,
                 self.settings.auto_round_limit,
                 self.settings.poll_interval_seconds,
@@ -1087,10 +1135,13 @@ impl App {
                     self.settings_selected = self.settings_selected.saturating_sub(1)
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    self.settings_selected = (self.settings_selected + 1).min(3)
+                    self.settings_selected = (self.settings_selected + 1).min(4)
                 }
-                KeyCode::Left => self.adjust_setting(-1, reval_tx),
-                KeyCode::Right => self.adjust_setting(1, reval_tx),
+                KeyCode::Left => self.adjust_setting(-1, reval_tx, refresh_tx),
+                KeyCode::Right => self.adjust_setting(1, reval_tx, refresh_tx),
+                KeyCode::Enter if self.settings_selected == 0 => {
+                    self.toggle_auto_resolve(reval_tx, refresh_tx)
+                }
                 _ => {}
             },
         }
@@ -1114,6 +1165,7 @@ impl App {
             }
             KeyCode::Enter => self.detail_expanded = !self.detail_expanded,
             KeyCode::Char('r') => self.manual_resolve(reval_tx),
+            KeyCode::Char('A') => self.toggle_auto_resolve(reval_tx, refresh_tx),
             KeyCode::Char('f') | KeyCode::F(5) => {
                 self.spawn_refresh(refresh_tx);
                 self.status_message = Some("refreshing…".into());

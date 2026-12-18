@@ -243,6 +243,11 @@ pub struct DecideCtx {
     pub fresh: bool,
     pub has_active_worker: bool,
     pub auto_limit: u32,
+    /// Global auto-resolve switch. When false, Auto decisions wait;
+    /// Manual decisions are unaffected. Bookkeeping that runs before
+    /// the Auto branch (settlement, episode end/start, carry-over)
+    /// still happens either way.
+    pub auto_resolve_enabled: bool,
     pub now: DateTime<Utc>,
 }
 
@@ -332,6 +337,11 @@ pub fn decide(
     }
 
     if source == DispatchSource::Auto {
+        if !ctx.auto_resolve_enabled {
+            tracker.last_stop_reason =
+                Some("auto resolve disabled (toggle with A or in Settings)".into());
+            return Decision::Wait("auto resolve disabled".into());
+        }
         if tracker.auto_rounds_used >= ctx.auto_limit {
             tracker.phase = Phase::Exhausted;
             tracker.last_stop_reason = Some(format!(
@@ -359,7 +369,15 @@ mod tests {
             fresh: true,
             has_active_worker: false,
             auto_limit: 3,
+            auto_resolve_enabled: true,
             now,
+        }
+    }
+
+    fn ctx_auto_off(now: DateTime<Utc>) -> DecideCtx {
+        DecideCtx {
+            auto_resolve_enabled: false,
+            ..ctx(now)
         }
     }
 
@@ -617,5 +635,70 @@ mod tests {
             decide(&mut t, &pr, &ev, &ctx(now), DispatchSource::Manual),
             Decision::Wait(_)
         ));
+    }
+
+    #[test]
+    fn auto_disabled_blocks_auto_but_not_manual() {
+        let now = Utc::now();
+        let pr = failing_pr();
+        let ev = evaluate(&pr, "me");
+        let mut t = TrackerState::new(42);
+        match decide(&mut t, &pr, &ev, &ctx_auto_off(now), DispatchSource::Auto) {
+            Decision::Wait(why) => assert!(why.contains("auto resolve disabled"), "{why}"),
+            Decision::Dispatch => panic!("auto dispatch while disabled"),
+        }
+        assert_eq!(
+            decide(&mut t, &pr, &ev, &ctx_auto_off(now), DispatchSource::Manual),
+            Decision::Dispatch
+        );
+    }
+
+    #[test]
+    fn auto_disabled_does_not_exhaust_budget_or_suppress() {
+        let now = Utc::now();
+        let pr = failing_pr();
+        let ev = evaluate(&pr, "me");
+        let mut t = TrackerState::new(42);
+        t.auto_rounds_used = 3;
+        // Disabled takes precedence over exhaustion bookkeeping: no
+        // Exhausted phase, budget/signature state untouched, so
+        // re-enabling resumes the same episode exactly as before.
+        assert!(matches!(
+            decide(&mut t, &pr, &ev, &ctx_auto_off(now), DispatchSource::Auto),
+            Decision::Wait(_)
+        ));
+        assert_eq!(t.phase, Phase::Active);
+        assert_eq!(t.auto_rounds_used, 3);
+        assert!(!t.suppress_signature);
+        assert_eq!(
+            t.last_stop_reason.as_deref(),
+            Some("auto resolve disabled (toggle with A or in Settings)")
+        );
+    }
+
+    #[test]
+    fn auto_disabled_settlement_and_episode_end_still_progress() {
+        let now = Utc::now();
+        // Settlement gate opens while auto is off.
+        let mut t = TrackerState::new(42);
+        t.phase = Phase::Settling;
+        t.settling_started_at = Some(now);
+        let pr = failing_pr();
+        let ev = evaluate(&pr, "me");
+        assert!(matches!(
+            decide(&mut t, &pr, &ev, &ctx_auto_off(now), DispatchSource::Auto),
+            Decision::Wait(_)
+        ));
+        assert!(!t.is_settling());
+        assert_eq!(t.phase, Phase::Active);
+        // Clean settled PR still ends its episode while auto is off.
+        let pr2 = base_pr();
+        let ev2 = evaluate(&pr2, "me");
+        assert!(matches!(
+            decide(&mut t, &pr2, &ev2, &ctx_auto_off(now), DispatchSource::Auto),
+            Decision::Wait(_)
+        ));
+        assert_eq!(t.phase, Phase::WaitingMerge);
+        assert!(t.episode_ended);
     }
 }

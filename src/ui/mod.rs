@@ -180,7 +180,22 @@ fn header(app: &App) -> Paragraph<'_> {
             app.queue.len()
         )),
     ]);
-    let mut line2_spans = vec![Span::raw(format!("Refresh: {refresh}  "))];
+    let auto_span = if app.settings.auto_resolve_enabled {
+        Span::styled(
+            "AUTO ON  ",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled(
+            "AUTO OFF — MANUAL ONLY  ",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )
+    };
+    let mut line2_spans = vec![Span::raw(format!("Refresh: {refresh}  ")), auto_span];
     if !app.deps.all_present() {
         line2_spans.push(Span::styled(
             format!("Deps: {} — see Logs/Settings ", app.deps.summary()),
@@ -234,7 +249,7 @@ fn footer(app: &App) -> Paragraph<'_> {
         "Search: type to filter · Enter/Esc to finish"
     } else {
         match app.tab {
-            Tab::Dashboard => "↑↓ select · Enter detail · r resolve · f refresh · o open PR · / search · 1-4 tabs · ? help · q quit",
+            Tab::Dashboard => "↑↓ select · Enter detail · r resolve · A auto on/off · f refresh · o open PR · / search · 1-4 tabs · ? help · q quit",
             Tab::InProgress => "↑↓ select · x cancel worker · Enter toggle log · 1-4 tabs · ? help · q quit",
             Tab::Logs => "↑↓ scroll · p filter by selected PR · a all logs · 1-4 tabs · ? help · q quit",
             Tab::Settings => "↑↓ select · ←→ adjust · 1-4 tabs · ? help · q quit",
@@ -246,7 +261,12 @@ fn footer(app: &App) -> Paragraph<'_> {
             Style::default().fg(Color::DarkGray),
         )),
         Line::from(Span::raw(format!(
-            "poll {}s · auto rounds ≤{} · settling timeout {}m",
+            "auto {} (A toggles) · poll {}s · auto rounds ≤{} · settling timeout {}m",
+            if app.settings.auto_resolve_enabled {
+                "ON"
+            } else {
+                "OFF"
+            },
             app.settings.poll_interval_seconds,
             app.settings.auto_round_limit,
             app.settings.settlement_timeout_minutes
@@ -559,6 +579,9 @@ fn detail_text(app: &App, pr: &PullRequestSnapshot) -> String {
                 elapsed, app.settings.settlement_timeout_minutes
             ));
         }
+        if !app.settings.auto_resolve_enabled {
+            s.push_str("Auto-resolve: OFF (press A to enable · r to resolve manually)\n");
+        }
     }
     s
 }
@@ -702,6 +725,10 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
     let s = &app.settings;
     let rows = [
         format!(
+            "Auto-resolve workers: {}   (←→/Enter toggle, default ON — OFF = manual r only)",
+            if s.auto_resolve_enabled { "ON" } else { "OFF" }
+        ),
+        format!(
             "Worker concurrency: {}   (←→ adjust, default 3)",
             s.worker_concurrency
         ),
@@ -734,7 +761,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
     }
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(6), Constraint::Min(4)])
+        .constraints([Constraint::Length(7), Constraint::Min(4)])
         .split(area);
     let mut state = ListState::default();
     state.select(Some(app.settings_selected));
@@ -807,7 +834,8 @@ Prloom — @me PR tracker + OpenCode worker dispatcher
 Tabs: 1 Dashboard · 2 In Progress · 3 Logs · 4 Settings (←→ adjust in Settings)
 
 Dashboard: ↑↓/j/k select · Enter details · r manual Resolve (same gates as auto)
-           f/F5 refresh · o open PR · / search (number/title/branches) · 1..8 filter chips toggle, All clears
+           A toggle auto-resolve (global, persisted, default ON) · f/F5 refresh · o open PR
+           / search (number/title/branches) · 1..8 filter chips toggle, All clears
 In Progress: ↑↓ select · x cancel (queued: no round counted; running: counted, same-signature auto suppressed)
 Logs: ↑↓ scroll · p filter to selected PR · a show all
 Global: ? help · q quit
@@ -818,6 +846,11 @@ Old-SHA Request-Changes = carry-over → Waiting ReReview (episode continues, bu
 
 Post-push settlement: after a worker pushes, no new dispatch (auto or manual) until all
 checks on the new head are terminal AND mergeable != UNKNOWN. 30m timeout only warns.
+
+Auto-resolve OFF (A, or Settings row 1): no new automatic dispatch. Running workers
+finish; queued auto workers are dropped at revalidation (not counted); manual r still
+works. Polling, settlement, and episode bookkeeping continue, and budgets/dedup are
+preserved — turning it back ON resumes the same episode (and refreshes immediately).
 
 Rounds: auto budget default 3 per episode. First manual dispatch counts toward it;
 manual extras beyond the budget are counted separately and never restore it.
