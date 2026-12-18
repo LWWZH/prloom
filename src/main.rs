@@ -45,10 +45,10 @@ async fn main() -> io::Result<()> {
         .cwd
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-    // Enter the TUI immediately; App::run drives initialization
-    // (dependency checks, discovery, recovery, auth) behind a
-    // loading screen with live phase/spinner updates, then goes
-    // straight into the dashboard while the first PR pull runs.
+    // Enter the TUI immediately; App::run renders the dashboard from
+    // the first frame while initialization (dependency checks,
+    // discovery, recovery, auth) and the first PR pull run as
+    // background tasks, their progress shown in the header banner.
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;

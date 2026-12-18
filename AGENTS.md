@@ -90,10 +90,16 @@ Windows); `tempfile = "3"` (0.3 does not compile here).
   URL derived from the chosen remote's transport style; never the
   base branch, never force-push. Success is judged by remote head
   SHA (`decide_outcome`), not the agent exit code.
-- **Startup UX:** TUI enters the loading splash first and phases
-  (deps → discover → recovery unregister → auth) update live;
+- **Startup UX:** no splash — the real dashboard renders from the
+  first frame while preparation (deps → discover → recovery
+  unregister → auth, as a spawned task reporting via `PrepMsg` with
+  progress in the shared `prep_progress` Arc) and every PR fetch
+  (staged `FetchProgress` from `fetch_open_prs`) show progress in a
+  collapsible banner under the header. Don't move init back before
+  alternate-screen or block the draw loop awaiting prep/retry;
   recovery must stay fast (see background deletion above) or the
-  splash looks hung. Don't move init back before alternate-screen.
+  banner looks hung. Quit before repo discovery must not
+  `save_state()` (global storage root would be clobbered).
 
 ## State & testing quirks
 

@@ -1,4 +1,4 @@
-use crate::app::{App, Filter};
+use crate::app::{App, Filter, PrepStage};
 use crate::domain::*;
 use crate::logging::event::LogLevel;
 use crate::tracking::engine::Phase;
@@ -6,7 +6,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph, Wrap},
     Frame,
 };
 
@@ -65,28 +65,51 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-/// Loading splash shown while startup phases run (before the main
-/// dashboard exists). The spinner advances with `tick` (200ms steps).
-pub fn draw_loading(frame: &mut Frame, phase: &str, cwd: &std::path::Path, tick: u32) {
-    const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-    let spinner = SPINNER[(tick % 10) as usize];
-    let area = centered(frame.area(), 62, 34);
-    let text = vec![
-        Line::from(Span::styled(
-            format!("{spinner} Prloom 正在启动"),
-            Style::default().add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-        Line::from(phase.to_string()),
-        Line::from(format!("目录: {}", cwd.display())),
-        Line::from("初始化完成后自动进入 Dashboard 并拉取 PR…"),
-    ];
-    frame.render_widget(Clear, area);
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// Collapsible progress banner under the header/tab bar, shown while
+/// preparation or a PR fetch is in flight. Replaces the old startup
+/// splash: the normal TUI renders from the first frame and this
+/// strip carries the stage, counts, elapsed time, and a bar.
+fn draw_banner(frame: &mut Frame, app: &App, area: Rect) {
+    let spinner = SPINNER[(app.tick % 10) as usize];
+    let (title, line, percent) = if app.init_in_flight {
+        let p = app.prep_snapshot();
+        (
+            " Preparation — not ready ",
+            format!("{spinner} {}  ·  {}s", p.label(), p.elapsed_secs()),
+            p.percent(),
+        )
+    } else {
+        match app.fetch_snapshot() {
+            Some(f) => (
+                " Fetching PRs ",
+                format!("{spinner} {}  ·  {}s", f.label(), f.elapsed_secs()),
+                f.percent(),
+            ),
+            None => (" Fetching PRs ", format!("{spinner} 正在拉取 PR…"), 10),
+        }
+    };
+    let block = styled_block(title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Length(1)])
+        .split(inner);
     frame.render_widget(
-        Paragraph::new(text)
-            .block(styled_block(" Prloom — 启动中 "))
-            .wrap(Wrap { trim: false }),
-        area,
+        Paragraph::new(Line::from(Span::styled(
+            line,
+            Style::default().add_modifier(Modifier::BOLD),
+        ))),
+        rows[0],
+    );
+    frame.render_widget(
+        Gauge::default()
+            .percent(percent)
+            .label(format!("{percent}%"))
+            .gauge_style(Style::default().fg(Color::Cyan)),
+        rows[1],
     );
 }
 
@@ -107,25 +130,31 @@ pub fn draw(frame: &mut Frame, app: &App) {
         return;
     }
 
+    let banner = app.banner_visible();
+    let mut constraints = vec![Constraint::Length(3), Constraint::Length(1)];
+    if banner {
+        constraints.push(Constraint::Length(4));
+    }
+    constraints.push(Constraint::Min(5));
+    constraints.push(Constraint::Length(3));
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Length(1),
-            Constraint::Min(5),
-            Constraint::Length(3),
-        ])
+        .constraints(constraints)
         .split(size);
 
     frame.render_widget(header(app), chunks[0]);
     frame.render_widget(tab_bar(app), chunks[1]);
-    match app.tab {
-        Tab::Dashboard => draw_dashboard(frame, app, chunks[2]),
-        Tab::InProgress => draw_in_progress(frame, app, chunks[2]),
-        Tab::Logs => draw_logs(frame, app, chunks[2]),
-        Tab::Settings => draw_settings(frame, app, chunks[2]),
+    let (body_idx, footer_idx) = if banner { (3, 4) } else { (2, 3) };
+    if banner {
+        draw_banner(frame, app, chunks[2]);
     }
-    frame.render_widget(footer(app), chunks[3]);
+    match app.tab {
+        Tab::Dashboard => draw_dashboard(frame, app, chunks[body_idx]),
+        Tab::InProgress => draw_in_progress(frame, app, chunks[body_idx]),
+        Tab::Logs => draw_logs(frame, app, chunks[body_idx]),
+        Tab::Settings => draw_settings(frame, app, chunks[body_idx]),
+    }
+    frame.render_widget(footer(app), chunks[footer_idx]);
 
     if app.help {
         draw_help(frame, size);
@@ -196,7 +225,16 @@ fn header(app: &App) -> Paragraph<'_> {
         )
     };
     let mut line2_spans = vec![Span::raw(format!("Refresh: {refresh}  ")), auto_span];
-    if !app.deps.all_present() {
+    let checking_deps =
+        app.init_in_flight && matches!(app.prep_snapshot().stage, PrepStage::CheckingDeps);
+    if checking_deps {
+        // DepsStatus is still the all-None default; don't flash a
+        // false MISSING warning on the first frames.
+        line2_spans.push(Span::styled(
+            "Deps: checking… ",
+            Style::default().fg(Color::DarkGray),
+        ));
+    } else if !app.deps.all_present() {
         line2_spans.push(Span::styled(
             format!("Deps: {} — see Logs/Settings ", app.deps.summary()),
             Style::default().fg(Color::Yellow),
@@ -344,8 +382,10 @@ fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
     if filtered.is_empty() {
         let loading = app.prs.is_empty() && (app.refresh_in_flight || app.last_refresh.is_none());
         let dots = ".".repeat(((app.now().timestamp() % 4) + 1) as usize);
-        items.push(ListItem::new(if loading {
-            format!("正在拉取 @me 的 Open PR{dots}（含 checks 与 review 详情，首次约 30–90 秒）")
+        items.push(ListItem::new(if app.init_in_flight {
+            "Preparing… — progress shown in the banner above.".to_string()
+        } else if loading {
+            format!("正在拉取 @me 的 Open PR{dots}（进度见上方 banner）")
         } else if app.prs.is_empty() {
             "No open @me PRs found. Press f to refresh.".to_string()
         } else {

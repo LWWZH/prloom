@@ -2,7 +2,7 @@ use crate::command::{CommandRunner, TokioCommandRunner};
 use crate::config::settings::Settings;
 use crate::domain::*;
 use crate::git::repository::{check_dependencies, discover, push_url, DepsStatus, RepoDiscovery};
-use crate::github::client::GithubClient;
+use crate::github::client::{FetchProgress, GithubClient};
 use crate::logging::event::{dispatch_log_line, LogEntry, LogLevel};
 use crate::persistence::storage::{PersistedState, Storage, WorkerRecord};
 use crate::tracking::engine::*;
@@ -56,6 +56,91 @@ struct RevalMsg {
     result: std::result::Result<PullRequestSnapshot, String>,
 }
 
+/// Preparation stages shown in the banner while startup runs as a
+/// spawned task. `RecoveringWorktrees` is only entered when a prior
+/// run left interrupted worker records to unregister.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrepStage {
+    CheckingDeps,
+    DiscoveringRepo,
+    LoadingState,
+    RecoveringWorktrees { done: usize, total: usize },
+    Authenticating,
+    Ready,
+}
+
+#[derive(Debug, Clone)]
+pub struct PrepProgress {
+    pub stage: PrepStage,
+    pub started_at: std::time::Instant,
+}
+
+impl PrepProgress {
+    pub fn new(stage: PrepStage) -> Self {
+        Self {
+            stage,
+            started_at: std::time::Instant::now(),
+        }
+    }
+
+    pub fn percent(&self) -> u16 {
+        match self.stage {
+            PrepStage::CheckingDeps => 5,
+            PrepStage::DiscoveringRepo => 25,
+            PrepStage::LoadingState => 45,
+            PrepStage::RecoveringWorktrees { done, total } => {
+                if total == 0 {
+                    70
+                } else {
+                    let frac = done.min(total) as f64 / total as f64;
+                    (50.0 + 20.0 * frac) as u16
+                }
+            }
+            PrepStage::Authenticating => 80,
+            PrepStage::Ready => 100,
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self.stage {
+            PrepStage::CheckingDeps => "正在检查依赖（git / gh / opencode）…".to_string(),
+            PrepStage::DiscoveringRepo => "正在发现当前 Git 仓库…".to_string(),
+            PrepStage::LoadingState => "正在恢复上次状态…".to_string(),
+            PrepStage::RecoveringWorktrees { done, total } => {
+                format!("正在恢复上次状态（注销孤儿 worktree {done}/{total}，目录删除在后台进行）…")
+            }
+            PrepStage::Authenticating => "正在向 gh 认证…".to_string(),
+            PrepStage::Ready => "正在准备首次拉取…".to_string(),
+        }
+    }
+
+    pub fn elapsed_secs(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
+    }
+}
+
+/// Outcome of a preparation run, produced by the scratch `App` the
+/// spawned task runs `init()` on and applied to the live `App` when
+/// it arrives. Carrying the fields explicitly (instead of moving the
+/// scratch App) keeps the draw loop free to render `ui::draw(self)`
+/// while preparation is in flight.
+struct PrepOutcome {
+    deps: DepsStatus,
+    repo: Option<RepoDiscovery>,
+    storage: Storage,
+    settings: Settings,
+    trackers: HashMap<u64, TrackerState>,
+    client: Option<Arc<GithubClient>>,
+    me: Option<String>,
+    fatal_error: Option<String>,
+    status_message: Option<String>,
+    logs: Vec<LogEntry>,
+}
+
+enum PrepMsg {
+    Done(Box<PrepOutcome>),
+}
+
 pub struct App {
     runner: Arc<dyn CommandRunner>,
     cwd: PathBuf,
@@ -90,10 +175,18 @@ pub struct App {
     pub help: bool,
     pub should_quit: bool,
     pub refresh_in_flight: bool,
-    /// Current startup phase, shared with the loading screen renderer
-    /// while `init()` runs as a pinned future (Arc so the splash loop
-    /// can read it without borrowing App).
-    pub init_phase: Arc<std::sync::Mutex<String>>,
+    /// Preparation progress, shared with the spawned prep task (Arc so
+    /// the task can update it without borrowing App) and snapshotted
+    /// by the banner renderer on each draw.
+    pub prep_progress: Arc<std::sync::Mutex<PrepProgress>>,
+    /// True while a preparation task is running (startup or a
+    /// fatal-error retry). Only `q` is honored in this state.
+    pub init_in_flight: bool,
+    /// In-flight bulk fetch progress (all refreshes), snapshotted by
+    /// the banner; `None` when no refresh is running.
+    pub fetch_progress: Option<Arc<std::sync::Mutex<FetchProgress>>>,
+    /// 200ms tick counter driving banner/list spinners.
+    pub tick: u32,
     revalidating: usize,
     next_poll: tokio::time::Instant,
     worker_seq: u64,
@@ -136,7 +229,12 @@ impl App {
             help: false,
             should_quit: false,
             refresh_in_flight: false,
-            init_phase: Arc::new(std::sync::Mutex::new("正在启动…".to_string())),
+            prep_progress: Arc::new(std::sync::Mutex::new(PrepProgress::new(
+                PrepStage::CheckingDeps,
+            ))),
+            init_in_flight: false,
+            fetch_progress: None,
+            tick: 0,
             revalidating: 0,
             next_poll: tokio::time::Instant::now(),
             worker_seq: 0,
@@ -148,10 +246,28 @@ impl App {
         Utc::now()
     }
 
-    fn set_phase(&self, phase: &str) {
-        if let Ok(mut p) = self.init_phase.lock() {
-            *p = phase.to_string();
+    fn set_prep_stage(&self, stage: PrepStage) {
+        if let Ok(mut p) = self.prep_progress.lock() {
+            p.stage = stage;
         }
+    }
+
+    pub fn prep_snapshot(&self) -> PrepProgress {
+        self.prep_progress
+            .lock()
+            .map(|p| p.clone())
+            .unwrap_or_else(|_| PrepProgress::new(PrepStage::Ready))
+    }
+
+    pub fn fetch_snapshot(&self) -> Option<FetchProgress> {
+        self.fetch_progress
+            .as_ref()
+            .and_then(|p| p.lock().ok().map(|g| (*g).clone()))
+    }
+
+    /// Banner shows while preparation or any PR fetch is in flight.
+    pub fn banner_visible(&self) -> bool {
+        self.init_in_flight || self.refresh_in_flight
     }
 
     fn push_log(&mut self, level: LogLevel, pr: Option<u64>, message: impl Into<String>) {
@@ -305,13 +421,76 @@ impl App {
         }
     }
 
-    /// Startup sequence driven behind the loading screen: each phase
-    /// updates `init_phase` so the splash renderer shows live progress
-    /// (dependency probes, discovery, recovery, auth) instead of a
-    /// black screen. The TUI loop starts only after init completes,
-    /// then the first PR pull runs in the background.
+    /// Spawn preparation as a background task so the main loop can
+    /// render the real TUI (and honor `q`) from the first frame. The
+    /// task runs the existing `init()`/`try_discover()` verbatim on a
+    /// scratch `App` — preserving every log/status side effect and
+    /// the fast-unregister/background-delete recovery split — and
+    /// sends back a `PrepOutcome` snapshot for `apply_prep_outcome`.
+    /// The scratch App shares this App's `prep_progress` Arc, so
+    /// banner stages update live. Used at startup and for the
+    /// fatal-error `r` retry; never blocks the draw loop.
+    fn spawn_prep(&mut self, tx: &mpsc::UnboundedSender<PrepMsg>) {
+        if self.init_in_flight {
+            return;
+        }
+        self.init_in_flight = true;
+        self.fatal_error = None;
+        if let Ok(mut p) = self.prep_progress.lock() {
+            *p = PrepProgress::new(PrepStage::CheckingDeps);
+        }
+        let mut scratch = App::new(self.cwd.clone());
+        scratch.runner = self.runner.clone();
+        scratch.prep_progress = self.prep_progress.clone();
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            scratch.init().await;
+            let outcome = PrepOutcome {
+                deps: scratch.deps.clone(),
+                repo: scratch.repo.clone(),
+                storage: Storage {
+                    root: scratch.storage.root.clone(),
+                },
+                settings: scratch.settings.clone(),
+                trackers: scratch.trackers.clone(),
+                client: scratch.client.clone(),
+                me: scratch.me.clone(),
+                fatal_error: scratch.fatal_error.clone(),
+                status_message: scratch.status_message.clone(),
+                logs: scratch.logs.iter().cloned().collect(),
+            };
+            let _ = tx.send(PrepMsg::Done(Box::new(outcome)));
+        });
+    }
+
+    fn apply_prep_outcome(&mut self, out: PrepOutcome) {
+        self.init_in_flight = false;
+        self.deps = out.deps;
+        self.repo = out.repo;
+        self.storage = out.storage;
+        self.settings = out.settings;
+        for (n, t) in out.trackers {
+            self.trackers.insert(n, t);
+        }
+        self.client = out.client;
+        self.me = out.me;
+        self.fatal_error = out.fatal_error;
+        if out.status_message.is_some() {
+            self.status_message = out.status_message;
+        }
+        for entry in out.logs {
+            self.push_log(entry.level, entry.pr, entry.message);
+        }
+        self.set_prep_stage(PrepStage::Ready);
+    }
+
+    /// Startup sequence run by the spawned prep task (see
+    /// `spawn_prep`): each step updates `prep_progress` so the banner
+    /// in the normal TUI shows live progress (dependency probes,
+    /// discovery, recovery, auth) while the dashboard renders. The
+    /// main loop starts the first PR pull when the outcome arrives.
     async fn init(&mut self) {
-        self.set_phase("正在检查依赖（git / gh / opencode）…");
+        self.set_prep_stage(PrepStage::CheckingDeps);
         self.deps = check_dependencies(self.runner.as_ref()).await;
         if self.deps.all_present() {
             self.log_info(None, format!("dependencies ok: {}", self.deps.summary()));
@@ -325,9 +504,9 @@ impl App {
             );
             self.status_message = Some("⚠ dependency missing — see Logs".into());
         }
-        self.set_phase("正在发现当前 Git 仓库…");
+        self.set_prep_stage(PrepStage::DiscoveringRepo);
         self.try_discover().await;
-        self.set_phase("正在准备首次拉取…");
+        self.set_prep_stage(PrepStage::Ready);
     }
 
     async fn try_discover(&mut self) {
@@ -344,6 +523,7 @@ impl App {
                 self.storage = Storage::for_repo(&repo_id);
                 // Recovery: load episode/dedup state; clean orphan worktrees;
                 // never resume old dispatch intent.
+                self.set_prep_stage(PrepStage::LoadingState);
                 match self.storage.load() {
                     Ok(state) => {
                         self.settings = state.settings;
@@ -351,12 +531,11 @@ impl App {
                             self.trackers.insert(t.number, t);
                         }
                         if !state.worker_registry.is_empty() {
-                            self.set_phase(
-                                "正在恢复上次状态（注销孤儿 worktree，目录删除在后台进行）…",
-                            );
+                            let total = state.worker_registry.len();
+                            self.set_prep_stage(PrepStage::RecoveringWorktrees { done: 0, total });
                             self.log_warn(None, format!("recovered {} interrupted worker record(s); cleaning orphan worktrees, not resuming them", state.worker_registry.len()));
                             if let Some(repo_root) = self.repo.as_ref().map(|r| r.root.clone()) {
-                                for rec in &state.worker_registry {
+                                for (idx, rec) in state.worker_registry.iter().enumerate() {
                                     let p = PathBuf::from(&rec.worktree_path);
                                     if p.exists() {
                                         // Fast path only: unregister in git.
@@ -413,6 +592,10 @@ impl App {
                                             }
                                         });
                                     }
+                                    self.set_prep_stage(PrepStage::RecoveringWorktrees {
+                                        done: idx + 1,
+                                        total,
+                                    });
                                 }
                             }
                             // Interrupted workers count as crashed for
@@ -442,7 +625,7 @@ impl App {
                 self.client = Some(Arc::new(GithubClient::new(self.runner.clone(), repo_id)));
                 self.fatal_error = None;
                 if let Some(client) = &self.client {
-                    self.set_phase("正在向 gh 认证…");
+                    self.set_prep_stage(PrepStage::Authenticating);
                     match client.me().await {
                         Ok(me) => {
                             self.log_info(None, format!("authenticated as {me}"));
@@ -473,9 +656,14 @@ impl App {
             return;
         };
         self.refresh_in_flight = true;
+        let progress = Arc::new(std::sync::Mutex::new(FetchProgress::new()));
+        self.fetch_progress = Some(progress.clone());
         let tx = tx.clone();
         tokio::spawn(async move {
-            let res = client.fetch_open_prs().await.map_err(|e| e.to_string());
+            let res = client
+                .fetch_open_prs(Some(progress))
+                .await
+                .map_err(|e| e.to_string());
             let _ = tx.send(RefreshMsg::Done(res));
         });
     }
@@ -486,6 +674,7 @@ impl App {
         _worker_tx: &mpsc::UnboundedSender<WorkerEvent>,
     ) {
         self.refresh_in_flight = false;
+        self.fetch_progress = None;
         self.next_poll =
             tokio::time::Instant::now() + Duration::from_secs(self.settings.poll_interval_seconds);
         match res {
@@ -1058,7 +1247,16 @@ impl App {
         key: KeyEvent,
         reval_tx: &mpsc::UnboundedSender<RevalMsg>,
         refresh_tx: &mpsc::UnboundedSender<RefreshMsg>,
+        prep_tx: &mpsc::UnboundedSender<PrepMsg>,
     ) {
+        // While preparation runs, only quit is honored: applying the
+        // outcome would clobber anything toggled against defaults.
+        if self.init_in_flight {
+            if key.code == KeyCode::Char('q') {
+                self.should_quit = true;
+            }
+            return;
+        }
         if self.search_active {
             match key.code {
                 KeyCode::Enter | KeyCode::Esc => self.search_active = false,
@@ -1078,8 +1276,7 @@ impl App {
             match key.code {
                 KeyCode::Char('q') => self.should_quit = true,
                 KeyCode::Char('r') => {
-                    self.fatal_error = None;
-                    self.try_discover().await;
+                    self.spawn_prep(prep_tx);
                 }
                 _ => {}
             }
@@ -1205,30 +1402,10 @@ impl App {
         &mut self,
         terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     ) -> std::io::Result<()> {
-        // Splash phase: TUI is already on screen; drive init() while
-        // redrawing the loading view (live phase + spinner) until it
-        // completes. init_phase is Arc-shared so the renderer doesn't
-        // borrow App while the init future holds &mut App.
-        {
-            let cwd = self.cwd.clone();
-            let phase_arc = self.init_phase.clone();
-            let mut init_fut = Box::pin(self.init());
-            let mut tick: u32 = 0;
-            loop {
-                let phase = phase_arc
-                    .lock()
-                    .map(|p| p.clone())
-                    .unwrap_or_else(|_| "正在启动…".to_string());
-                terminal.draw(|f| ui::draw_loading(f, &phase, &cwd, tick))?;
-                tokio::select! {
-                    _ = &mut init_fut => break,
-                    _ = tokio::time::sleep(Duration::from_millis(200)) => {
-                        tick = tick.wrapping_add(1);
-                    }
-                }
-            }
-        }
-
+        // The real TUI renders from the first frame: preparation runs
+        // as a spawned task (see `spawn_prep`) and its stages show in
+        // the dashboard banner while the normal loop below runs. The
+        // first PR pull is spawned when the prep outcome arrives.
         let (key_tx, mut key_rx) = mpsc::unbounded_channel::<KeyEvent>();
         std::thread::spawn(move || loop {
             match crossterm::event::read() {
@@ -1247,17 +1424,26 @@ impl App {
         let (refresh_tx, mut refresh_rx) = mpsc::unbounded_channel::<RefreshMsg>();
         let (reval_tx, mut reval_rx) = mpsc::unbounded_channel::<RevalMsg>();
         let (worker_tx, mut worker_rx) = mpsc::unbounded_channel::<WorkerEvent>();
+        let (prep_tx, mut prep_rx) = mpsc::unbounded_channel::<PrepMsg>();
 
-        if self.client.is_some() {
-            self.spawn_refresh(&refresh_tx);
-        }
+        self.spawn_prep(&prep_tx);
 
         loop {
             terminal.draw(|f| ui::draw(f, self))?;
             tokio::select! {
                 biased;
+                Some(msg) = prep_rx.recv() => {
+                    match msg {
+                        PrepMsg::Done(out) => {
+                            self.apply_prep_outcome(*out);
+                            if self.client.is_some() {
+                                self.spawn_refresh(&refresh_tx);
+                            }
+                        }
+                    }
+                }
                 Some(key) = key_rx.recv() => {
-                    self.handle_key(key, &reval_tx, &refresh_tx).await;
+                    self.handle_key(key, &reval_tx, &refresh_tx, &prep_tx).await;
                 }
                 Some(ev) = worker_rx.recv() => {
                     self.handle_worker_event(ev);
@@ -1276,6 +1462,7 @@ impl App {
                     self.spawn_revalidations(&reval_tx);
                 }
                 _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                    self.tick = self.tick.wrapping_add(1);
                     if self.client.is_some() && !self.refresh_in_flight && tokio::time::Instant::now() >= self.next_poll {
                         self.spawn_refresh(&refresh_tx);
                     }
@@ -1288,10 +1475,48 @@ impl App {
                 }
             }
             if self.should_quit {
-                self.save_state();
+                // Only persist once repo-scoped storage exists: before
+                // discovery the storage root is the global data dir,
+                // and saving defaults there would clobber state.json.
+                if self.repo.is_some() {
+                    self.save_state();
+                }
                 break;
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prep_progress_percent_and_recovery_label() {
+        let mut p = PrepProgress::new(PrepStage::CheckingDeps);
+        assert_eq!(p.percent(), 5);
+        p.stage = PrepStage::DiscoveringRepo;
+        assert_eq!(p.percent(), 25);
+        p.stage = PrepStage::RecoveringWorktrees { done: 1, total: 4 };
+        assert_eq!(p.percent(), 55);
+        assert!(p.label().contains("1/4"), "{}", p.label());
+        p.stage = PrepStage::RecoveringWorktrees { done: 0, total: 0 };
+        assert_eq!(p.percent(), 70);
+        p.stage = PrepStage::Ready;
+        assert_eq!(p.percent(), 100);
+    }
+
+    #[test]
+    fn banner_visible_only_while_prep_or_fetch_in_flight() {
+        let mut app = App::new(PathBuf::from("."));
+        assert!(!app.banner_visible());
+        app.init_in_flight = true;
+        assert!(app.banner_visible());
+        app.init_in_flight = false;
+        app.refresh_in_flight = true;
+        assert!(app.banner_visible());
+        app.refresh_in_flight = false;
+        assert!(!app.banner_visible());
     }
 }

@@ -10,7 +10,8 @@ use crate::domain::*;
 use crate::error::{PrloomError, Result};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 const LIST_FIELDS: &str = "number,title,url,author,isDraft,state,headRefName,headRefOid,headRepository,headRepositoryOwner,isCrossRepository,maintainerCanModify,baseRefName,mergeable,mergeStateStatus,reviewDecision,reviews,statusCheckRollup,updatedAt";
 
@@ -240,6 +241,100 @@ pub struct GithubClient {
     repo: RepositoryId,
 }
 
+/// Stage of a bulk PR fetch, reported to the TUI banner while
+/// `fetch_open_prs` runs. Shared behind `Arc<Mutex<_>>` (same pattern
+/// as preparation progress) so the draw loop can snapshot it on its
+/// 200ms tick without channel-ordering races against `Done`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchStage {
+    CoreList,
+    HeadList,
+    Checks,
+    Details,
+    Merging,
+}
+
+#[derive(Debug, Clone)]
+pub struct FetchProgress {
+    pub stage: FetchStage,
+    pub pr_count: Option<usize>,
+    pub batches_done: usize,
+    pub batches_total: usize,
+    pub head_degraded: bool,
+    pub checks_degraded: bool,
+    pub started_at: Instant,
+}
+
+impl FetchProgress {
+    pub fn new() -> Self {
+        Self {
+            stage: FetchStage::CoreList,
+            pr_count: None,
+            batches_done: 0,
+            batches_total: 0,
+            head_degraded: false,
+            checks_degraded: false,
+            started_at: Instant::now(),
+        }
+    }
+
+    pub fn percent(&self) -> u16 {
+        match self.stage {
+            FetchStage::CoreList => 10,
+            FetchStage::HeadList => 35,
+            FetchStage::Checks => 50,
+            FetchStage::Details => {
+                if self.batches_total == 0 {
+                    95
+                } else {
+                    let frac = self.batches_done.min(self.batches_total) as f64
+                        / self.batches_total as f64;
+                    (50.0 + 45.0 * frac) as u16
+                }
+            }
+            FetchStage::Merging => 98,
+        }
+    }
+
+    pub fn label(&self) -> String {
+        let mut s = match self.stage {
+            FetchStage::CoreList => "Fetching PR list…".to_string(),
+            FetchStage::HeadList => "Fetching head/merge info…".to_string(),
+            FetchStage::Checks => "Fetching CI checks…".to_string(),
+            FetchStage::Details => format!(
+                "Fetching review details ({}/{}) batches…",
+                self.batches_done, self.batches_total
+            ),
+            FetchStage::Merging => "Merging PR data…".to_string(),
+        };
+        if let Some(n) = self.pr_count {
+            s.push_str(&format!(" ({n} PRs)"));
+        }
+        if self.head_degraded {
+            s.push_str(" · head info unavailable (display-only)");
+        }
+        if self.checks_degraded {
+            s.push_str(" · checks unavailable (display-only)");
+        }
+        s
+    }
+
+    pub fn elapsed_secs(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
+    }
+}
+
+fn update_progress(
+    progress: &Option<Arc<Mutex<FetchProgress>>>,
+    f: impl FnOnce(&mut FetchProgress),
+) {
+    if let Some(p) = progress {
+        if let Ok(mut g) = p.lock() {
+            f(&mut g);
+        }
+    }
+}
+
 /// Transient gateway/network failures worth retrying (spec §14/§15:
 /// a failed poll only marks state stale; retrying inside the poll
 /// keeps a single 502 from wasting the whole cycle).
@@ -342,7 +437,10 @@ impl GithubClient {
     /// All open PRs authored by @me in the configured repository.
     /// Two lighter list queries (core + checks) merged by number, then
     /// per-PR GraphQL details fetched concurrently.
-    pub async fn fetch_open_prs(&self) -> Result<Vec<PullRequestSnapshot>> {
+    pub async fn fetch_open_prs(
+        &self,
+        progress: Option<Arc<Mutex<FetchProgress>>>,
+    ) -> Result<Vec<PullRequestSnapshot>> {
         let list_args = |fields: &str| {
             vec![
                 "pr".into(),
@@ -362,6 +460,11 @@ impl GithubClient {
         // Query A (identity/display fields) is required: without the
         // PR list itself there is nothing honest to show.
         let mut raws: Vec<RawPr> = self.gh_json(list_args(LIST_FIELDS_A)).await?;
+        let pr_count = raws.len();
+        update_progress(&progress, |p| {
+            p.stage = FetchStage::HeadList;
+            p.pr_count = Some(pr_count);
+        });
         // Queries B (head/merge/review) and checks degrade, don't fail
         // the whole poll: a gateway 502 on either still leaves a usable
         // display snapshot, but rows missing those parts are marked
@@ -377,6 +480,10 @@ impl GithubClient {
                 (Vec::new(), false)
             }
         };
+        update_progress(&progress, |p| {
+            p.stage = FetchStage::Checks;
+            p.head_degraded = !b_ok;
+        });
         let (checks, checks_ok) = match self
             .gh_json::<Vec<RawChecks>>(list_args(CHECK_FIELDS))
             .await
@@ -420,6 +527,13 @@ impl GithubClient {
         // one request per PR — far fewer gateway round-trips, and each
         // batch stays well under the gateway's payload threshold.
         let numbers: Vec<u64> = raws.iter().map(|r| r.number).collect();
+        let batches_total = numbers.chunks(8).count();
+        update_progress(&progress, |p| {
+            p.stage = FetchStage::Details;
+            p.checks_degraded = !checks_ok;
+            p.batches_total = batches_total;
+            p.batches_done = 0;
+        });
         let mut detail_set = tokio::task::JoinSet::new();
         for chunk in numbers.chunks(8) {
             let chunk: Vec<u64> = chunk.to_vec();
@@ -432,7 +546,13 @@ impl GithubClient {
             if let Ok(map) = res {
                 details.extend(map);
             }
+            update_progress(&progress, |p| {
+                p.batches_done = p.batches_done.saturating_add(1);
+            });
         }
+        update_progress(&progress, |p| {
+            p.stage = FetchStage::Merging;
+        });
         let fetched_at = Utc::now();
         let mut out = Vec::with_capacity(raws.len());
         for raw in raws {
@@ -794,6 +914,29 @@ mod tests {
         assert!(is_retryable_gateway_error("API rate limit exceeded"));
         assert!(!is_retryable_gateway_error("HTTP 401 Bad credentials"));
         assert!(!is_retryable_gateway_error("not found"));
+    }
+
+    #[test]
+    fn fetch_progress_percent_and_label() {
+        let mut p = FetchProgress::new();
+        assert_eq!(p.percent(), 10);
+        p.stage = FetchStage::HeadList;
+        p.pr_count = Some(64);
+        assert_eq!(p.percent(), 35);
+        assert!(p.label().contains("64 PRs"), "{}", p.label());
+        p.stage = FetchStage::Details;
+        p.batches_total = 8;
+        p.batches_done = 4;
+        assert_eq!(p.percent(), 72);
+        assert!(p.label().contains("4/8"), "{}", p.label());
+        // Zero batches (no PRs) must not divide by zero / get stuck low.
+        p.batches_total = 0;
+        p.batches_done = 0;
+        assert_eq!(p.percent(), 95);
+        p.stage = FetchStage::Merging;
+        assert_eq!(p.percent(), 98);
+        p.head_degraded = true;
+        assert!(p.label().contains("display-only"), "{}", p.label());
     }
 
     #[test]
