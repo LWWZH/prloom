@@ -1,172 +1,265 @@
 # Prloom
 
-Prloom is a personal Rust TUI that tracks **your own** open GitHub PRs in the
-current repository (`@me`) and automatically dispatches isolated OpenCode
-workers to fix actionable problems — merge conflicts, CI failures on the
-current head SHA, and unresolved review feedback — pushing fixes back to each
-PR's own head branch.
+Track your own open GitHub PRs and dispatch isolated OpenCode workers to fix
+actionable problems.
 
-It is not a `gh`/`opencode` wrapper script: the core is a tracking engine
-that continuously reconciles fresh GitHub state with per-PR *episodes*
-(round budgets, dispatch deduplication, post-push settlement, review
-carry-over) so it dispatches neither too early, nor twice, nor on stale data.
+Prloom is a single-binary Rust TUI. It polls GitHub for the open PRs authored
+by `@me` in a repository, evaluates each one, and — when auto-resolve is
+enabled, or when you press `r` — sends an isolated OpenCode worker into a
+per-PR git worktree to fix issues such as merge conflicts, failing CI, and
+unresolved review feedback. Fixes are committed and pushed back to each PR's
+own head branch (never force-pushed, never to the base branch).
+
+> **Caution:** a live run dispatches real workers that can push commits to
+> real PR head branches. Auto-resolve is **off by default**; start by
+> reviewing the Dashboard and resolving PRs manually with `r` before turning
+> automatic dispatch on.
 
 ## How it works
 
 ```
-start Prloom → discover repo (upstream remote preferred, else origin)
-  → poll `gh` every 15s for @me's open PRs (+ GraphQL review threads/permissions)
-  → Tracking Engine evaluates each PR (pure function)
-      ├─ no actionable problem → keep waiting (Waiting CI / ReReview / Merge)
-      └─ actionable → gates (fresh state, writable head, no worker, episode
-                      budget, signature dedup, settlement gate)
-                      → Worker Queue (concurrency capped, default 3)
-                      → revalidate with a targeted fresh fetch at start time
+start Prloom → render the Dashboard immediately
+  → probe git/gh/opencode, discover the repo (upstream remote, else origin),
+    load per-repo state, recover interrupted workers, check gh auth
+  → poll gh every 15s (default) for @me's open PRs
+      (split queries + batched per-PR details; degraded rows are
+       display-only and never dispatched)
+  → evaluate each PR (pure function, no IO)
+      ├─ nothing actionable → keep waiting
+      └─ actionable → dispatch gate in tracking::engine
+                      (fresh state, writable head, no active worker,
+                       episode budget, signature dedup, settlement gate)
+                      → worker queue (concurrency-capped, default 3)
+                      → revalidate with a targeted fresh fetch
                       → isolated git worktree at the PR head SHA
-                      → `opencode run --auto` with a minimal prompt
-                        ("Resolve PR #N: <categories>" — no external text)
-                      → commit leftovers + non-force push to the PR head ref
-                      → verify remote head SHA → enter Settling
-  → Settling blocks *all* new dispatches until checks on the new head are
-    terminal AND mergeable != UNKNOWN; then re-evaluate from scratch
+                      → opencode run --auto --format json
+                        with a minimal prompt:
+                        "Resolve PR #N: <categories>"
+                      → commit leftovers + push to the PR head ref
+                      → verify the remote head SHA → Settling
+  → Settling blocks all new dispatches for that PR until checks on the new
+    head are terminal AND mergeable != UNKNOWN; then re-evaluate from scratch
 ```
 
-Worker outcomes are judged by the **remote head SHA**, not the agent's exit
-code. A round counts only once OpenCode actually starts.
+Worker outcomes are judged by the **remote head SHA**, not by the agent's
+exit code. A round counts only once OpenCode actually starts — worktree or
+spawn failures are uncounted infrastructure failures.
 
-### Key rules
+### What counts as actionable
 
-- **Auto-resolve toggle**: global, persisted, default OFF (`A` on any
-  tab — lowercase `a` also works on the Dashboard — or the first
-  Settings row). While OFF no new automatic
-  dispatch happens — running workers finish, queued auto workers are
-  dropped at revalidation (not counted), and manual `r` still works.
-  Polling/settlement/episode bookkeeping continue, and budgets/dedup
-  are preserved, so turning it back ON resumes the same episode.
-- **Auto budget**: 3 rounds per episode (configurable). The first manual
-  dispatch counts toward the budget; manual extras beyond it are counted
-  separately and never restore it. An episode ends only at a settled
-  *Waiting Merge*.
-- **Review carry-over**: a Request-Changes against an older SHA that GitHub
-  still displays after a push does **not** re-trigger a worker; the PR waits
-  in *Waiting ReReview* (episode and budget continue) until the reviewer
-  comments on the new head.
-- **Deduplication**: dispatch signature = head SHA + canonical actionable
-  reason set. No-change / crash / cancel / push-reject outcomes suppress
-  automatic redispatch of the same signature.
-- **Safety**: only `@me` open PRs; never the base branch; never force-push;
-  never merge/approve/reply or change draft state; no dispatch on stale
-  GitHub state; fork heads must be writable (`viewerPermission` ≥ WRITE) or
-  the PR is shown but never dispatched.
+Only **open** PRs authored by `@me`, and only against the **current head
+SHA**:
+
+| Reason | Rule |
+|---|---|
+| Conflict | `mergeable = CONFLICTING` |
+| CI failure | A completed check on the current head concluded `FAILURE`, `TIMED_OUT`, or `STARTUP_FAILURE` (pending, cancelled, skipped, and neutral checks are not failures) |
+| Review changes requested | A `CHANGES_REQUESTED` review submitted against the current head SHA |
+| Review thread | An unresolved, non-outdated review thread not authored by you, tied to the current head (bot threads count) |
+
+An old Request-Changes decision carried over onto a new head is **not**
+actionable: the PR moves to *Waiting ReReview* and the episode (and its
+budget) continues until the reviewer comments on the new head.
+
+### Key rules and safety properties
+
+- **Auto-resolve toggle (default OFF).** Press `A` on any tab (lowercase `a`
+  also works on the Dashboard), or use the first Settings row. While OFF, no
+  new automatic dispatch happens: running workers finish, queued automatic
+  workers are dropped at revalidation without counting a round, and manual
+  `r` still works. Polling, settlement, and episode bookkeeping continue, and
+  budgets/deduplication are preserved — turning it back ON resumes the same
+  episode and refreshes immediately.
+- **Round budget.** Default 3 automatic rounds per episode. The first manual
+  dispatch in an episode counts toward that budget; manual extras beyond it
+  are counted separately and never restore it. An episode ends when a settled
+  PR is clean and waiting to merge.
+- **Deduplication.** The dispatch signature is the head SHA plus the
+  canonical set of actionable reasons. No-change, crash, cancel, and
+  push-reject outcomes suppress automatic redispatch of the same signature.
+- **Settlement gate.** After a worker pushes, no new dispatch (automatic or
+  manual) is allowed until all checks on the new head are terminal and
+  `mergeable != UNKNOWN`. The settlement timeout (default 30m) only logs a
+  warning — it never opens the gate.
+- **Push safety.** Prloom only ever pushes to the PR's head repository and
+  ref (preserving SSH/HTTPS transport), never to the base branch, and never
+  force-pushes. You must hold `WRITE`, `ADMIN`, or `MAINTAIN` permission on
+  the PR head repository; otherwise the PR is shown but never dispatched.
+- **Minimal worker prompt.** The prompt contains only the PR number and the
+  actionable categories (`conflict`, `CI failures`, `reviews`). No CI logs,
+  review text, or other GitHub content is interpolated into the prompt — the
+  agent investigates the PR itself inside the worktree.
+- **Non-goals.** Prloom never merges, approves, replies to reviews, or
+  changes draft state.
 
 ## Prerequisites
 
 Prloom does not install or authenticate these for you:
 
-- **git** on PATH
-- **GitHub CLI (`gh`)**, authenticated: `gh auth login` (needs `repo` scope)
-- **OpenCode** on PATH (verified against v2.5.1; headless mode used is
-  `opencode run --auto --format json --title <...> <prompt>`)
+- **git** on `PATH`
+- **GitHub CLI (`gh`)**, authenticated with the `repo` scope: `gh auth login`
+- **OpenCode** on `PATH` (workers are launched as
+  `opencode run --auto --format json --title <…> <prompt>`)
 
-Missing dependencies are reported as a banner + log entries; Prloom still
-starts so you can inspect the problem and exit cleanly.
+Missing dependencies do not prevent the TUI from starting: they are reported
+in the header banner, the Settings tab, and the Logs, so you can inspect the
+problem and exit cleanly.
 
 ## Build & run
 
 ```bash
 cargo build --release
 # from inside any cloned GitHub repository:
-prloom            # or: prloom --cwd /path/to/repo
+target/release/prloom                # or: prloom --cwd /path/to/repo
 ```
 
-## TUI
+The only application-specific argument is `--cwd <repo>` (default: the
+current directory), apart from the standard `--help`/`--version`.
 
-Four tabs (keys `1`–`4` or Tab):
+## TUI guide
+
+Four tabs — press `1`–`4`, or `Tab` / `Shift+Tab` to cycle:
 
 | Tab | Purpose |
 |---|---|
-| Dashboard | @me open PRs (actionable first; rows color-coded by status/checks/review, columns drop out on narrow terminals), filter chips (All, Needs Attention, CI Failed, Conflict, Pending Review, Waiting, Mergeable, Draft, In Progress — combinable, Space clears), `/` search (number/title/head/base), ↑↓ select, PgUp/PgDn page, Home/End first/last, Enter details (PgUp/PgDn scroll the expanded pane), `r` manual Resolve (same gates as auto), `A`/`a` toggle auto-resolve (header shows AUTO ON/OFF; status bar confirms the change), `f` refresh, `o` open PR |
-| In Progress | Running + queued workers, round/source/stage/duration, log paths, latest output tail (Enter toggles a taller full-tail pane); `x` cancels (queued: not counted; running: counted + same-signature suppressed); `r`/`A` also work here. The Worktrees pane lists every Prloom-managed worktree (running / deleting / orphan / registered-but-missing) |
-| Logs | Newest-first event log with position/scrollbar; ↑↓/PgUp/PgDn scroll, Home = newest, End = oldest; `p` filter to selected PR, `a` all; `r`/`A` also work here |
-| Settings | Auto-resolve on/off (OFF; ←→/Enter toggles), worker concurrency (3), auto round limit (3), poll interval (15s), settlement timeout (30m) — adjustable with ←→, saved immediately; read-only repo/remote/paths/dependency status |
+| **Dashboard** (`1`) | Your open PRs, actionable ones first. Filter chips with counts (click-free toggles below), `/` search over number/title/head/base branch, `↑↓`/`j`/`k` select, `PgUp`/`PgDn` page, `Home`/`End` first/last, `Enter` expands/collapses Details (paging then scrolls the details pane instead of the selection), `f`/`F5` refresh, `o` open the PR in a browser |
+| **In Progress** (`2`) | Running and queued workers with round, source, stage, and duration; the latest worker output (`Enter` toggles compact/full tail); the Worktrees pane listing every Prloom-managed worktree as running / deleting / orphan / registered-but-missing. `x` (or `c`) cancels the selected worker |
+| **Logs** (`3`) | Newest-first in-app event log. `↑↓` scrolls (offset 0 = newest; `Home` = newest, `End` = oldest), `p` filters to the selected PR, `a` shows all |
+| **Settings** (`4`) | Adjustable settings (saved immediately) plus read-only repository, dependency, and data-path status |
 
-The status bar under the tab bar confirms every action — AUTO ON↔OFF transitions, queued or refused resolves (with the gate reason), worker starts, and keys pressed while not ready. Info messages fade after ~10s; ⚠ warnings stick until replaced. Tab badges surface problems without switching tabs: needs-attention count on Dashboard, warn/error count on Logs, and `!` on Settings while a dependency is missing. The layout adapts to small terminals (compact header/footer, wrapped filter chips at 80×24).
+### Global keys
 
-`?` shows in-app help (↑↓/PgUp/PgDn scroll it, Esc or `?` closes it). `q` or Ctrl+C quits (terminal is always restored): running workers are
-cancelled first — their OpenCode process trees are stopped and outcomes recorded — queued
-workers are dropped, and Prloom exits once they report back (press `q` again to force
-immediate exit). `C` (on any tab) scans Prloom worktrees and, after a `y` confirmation,
-removes orphan directories and stale registrations; running workers' worktrees are never
-touched, and unfinished agent work inside an orphan is lost.
+| Key | Action |
+|---|---|
+| `r` | Manually resolve the selected PR (same gates as automatic dispatch; works on every tab) |
+| `A` | Toggle auto-resolve (every tab; persisted; lowercase `a` is a Dashboard-only alias) |
+| `C` | Scan Prloom worktrees and, after a `y` confirmation, remove orphans and stale registrations (running workers are never touched; unfinished agent work in an orphan is lost) |
+| `?` / `Esc` | Toggle/close the in-app help (`↑↓`/`PgUp`/`PgDn` scroll it) |
+| `q` / `Ctrl+C` | Quit gracefully: running workers are cancelled (their OpenCode process trees are stopped and outcomes recorded), queued workers are dropped, and Prloom exits once they report back (up to a 30s grace period). Press `q` again to force immediate exit |
+
+Dashboard filter chips are toggled with letter keys and combined; `Space`
+clears all filters:
+
+| Key | Filter |
+|---|---|
+| `n` | Needs Attention |
+| `i` | CI Failed |
+| `c` | Conflict |
+| `p` | Pending Review |
+| `w` | Waiting |
+| `m` | Mergeable |
+| `d` | Draft |
+| `g` | In Progress |
+
+The status bar under the tab bar confirms every action — including
+auto-resolve transitions, queued or refused resolves (with the gate reason),
+worker starts, and keys pressed while the app is not ready. Informational
+messages fade after about 10 seconds; `⚠` warnings stick until replaced. Tab
+badges surface problems without switching tabs (needs-attention count on
+Dashboard, warning/error count on Logs, `!` on Settings while a dependency
+is missing). The layout adapts to small terminals, including 80×24.
+
+### Cancelling workers
+
+On the In Progress tab, `x` cancels the selected worker: cancelling a queued
+worker does not count a round; cancelling a running worker counts the round
+and suppresses same-signature automatic redispatch.
+
+## Configuration
+
+Settings live in the Settings tab (arrow keys / `←→` to adjust, saved
+immediately) and are clamped to sane ranges on load:
+
+| Setting | Default | Range |
+|---|---|---|
+| Auto-resolve workers | OFF | on/off |
+| Worker concurrency | 3 | 1–16 |
+| Automatic round limit | 3 | 0–20 |
+| PR poll interval | 15s | 5–3600s |
+| Settlement timeout | 30m | 1–1440m (warning only) |
 
 ## Data locations
 
-Per-repository state under `%LOCALAPPDATA%\Prloom\<host>\<owner>\<repo>\`
-(`~/.local/share/prloom/...` on non-Windows):
+Per-repository state lives under
+`%LOCALAPPDATA%\Prloom\<host>\<owner>\<repo>\` on Windows
+(`~/.local/share/prloom/<host>/<owner>/<repo>/` elsewhere; if neither
+location is available, `./.prloom-data/<host>/<owner>/<repo>/` is used):
 
-- `state.json` — settings, episode/round counters, dispatch signatures,
-  worker registry (atomic tmp+rename writes, schema-versioned)
+- `state.json` — settings, episode/round counters, dispatch signatures, and
+  the worker registry (written atomically via tmp+rename, schema-versioned)
 - `logs/worker-*.log` — full OpenCode stdout/stderr per worker
+  (`logs/cleanup.log` records worktree deletions)
 - `worktrees/` — one detached worktree per worker round, removed afterwards
 
-On restart, settings/episodes/dedup state are restored, orphan worktrees
-from a previous run are cleaned up (never resumed), and PR state is rebuilt
-from GitHub — GitHub always wins over local memory.
+On restart, settings, episodes, and dedup state are restored; worktrees from
+interrupted workers are unregistered and cleaned up in the background (never
+resumed), and their signatures are marked suppressed so a restart can't
+tight-loop the same dispatch. PR state is always rebuilt from GitHub —
+GitHub wins over local memory.
 
-## Architecture
+## Development
 
-Single-binary Rust TUI. Domain/tracking logic is pure and UI-independent:
-
-```
-src/
-  domain/       PR/check/review model + pure actionable evaluation
-  tracking/     episode/settlement/dedup state machine (`decide`)
-  github/       gh pr list + GraphQL threads/permissions client
-  git/          repo discovery, remote parsing, worktrees, push
-  worker/       queue types, prompt, OpenCode executor lifecycle
-  persistence/  atomic JSON state
-  config/       settings
-  command.rs    unified structured command runner (no shell string concat)
-  app.rs        event loop orchestrating refresh → decide → queue → worker
-  ui/           ratatui screens
-```
-
-Crates: ratatui, crossterm, tokio, serde/serde_json, clap, thiserror,
-chrono, tracing. Async tasks never block the render loop; all decisions
-pass through the single `tracking::engine::decide` gate.
-
-## Development & testing
+Requires Rust (edition 2021; `rust-version = "1.82"` in `Cargo.toml` — check
+the MSRV before using newer std APIs):
 
 ```bash
 cargo fmt --check
 cargo check
-cargo test      # 60+ unit tests; engine logic needs no network
+cargo test            # in-module unit tests + tests/smoke.rs
+cargo test <substr>   # single test, e.g. cargo test settling_blocks
 cargo clippy --all-targets
+cargo build --release
 ```
 
-Unit tests cover the spec §17 matrix: actionable rules (SHA-scoped checks,
-reviews, threads, carry-over), settlement gating/timeout, episode budgets,
-signature dedup, queue/worker outcome rules, remote-URL parsing, and
-persistence round-trips. External commands are behind `CommandRunner`
-trait with a scriptable fake for tests.
+Tests need no network: domain/tracking logic is pure, external commands go
+through a `CommandRunner` trait with a scriptable fake, and fixtures live in
+`domain::test_support`. The crate is a single binary (`src/main.rs`, no lib
+crate); the smoke tests exercise it via `CARGO_BIN_EXE_prloom`.
 
-## Windows notes
+### Architecture
 
-Process-tree termination uses `taskkill /T` (on quit, every running worker's OpenCode tree
-is stopped before exit); paths follow `%LOCALAPPDATA%`;
-worktree/log paths avoid spaces assumptions by never going through a shell.
-Raw-mode terminal restore runs on exit and via a panic hook.
+```
+src/
+  domain/       pure PR/check/review model + actionable evaluation
+  tracking/     episode/settlement/dedup state machine; engine::decide is
+                the single gate that may authorize dispatch
+  github/       all GitHub access via the gh CLI (no own auth)
+  git/          repo discovery, remote parsing, worktrees, push destination
+  worker/       queue, minimal prompt, OpenCode executor lifecycle
+  persistence/  atomic JSON state under the per-repo data root
+  config/       settings
+  command.rs    the single place short-lived commands spawn
+  app.rs        event loop: refresh → decide → queue → revalidate → worker
+  ui/           ratatui screens
+```
+
+All background work (prep, refresh, revalidation, workers, worktree scans,
+cleanup) runs as spawned tasks reporting over channels, so the render loop
+never blocks on IO or disk scans. Key crates: ratatui, crossterm, tokio,
+serde/serde_json, clap, thiserror, chrono, unicode-width.
 
 ## Troubleshooting
 
 | Symptom | Likely cause / fix |
 |---|---|
-| Full-screen "Repository error" | Not in a repo, or no `upstream`/`origin` remote. `cd` into a clone; press `r` to retry. |
-| `STATE STALE` banner | Last `gh` poll failed — dispatch is paused by design. Check `gh auth status`, network, rate limits in Logs. |
-| PR shows "head repository is not writable" | Fork head without write permission; Prloom will never dispatch it. |
-| Worker never starts, queue grows | Concurrency cap reached, or revalidation keeps failing/settling — see In Progress + Logs for the exact cancel reason. |
-| "budget exhausted" | 3 auto rounds used this episode. Press `r` for a manual extra round (still gated), or wait for Waiting Merge to reset the episode. |
-| Actionable PR never auto-queues | Auto-resolve is probably OFF — check the `AUTO OFF — MANUAL ONLY` header banner; press `A` (or `a` on Dashboard, or use Settings row 1) to re-enable and watch the status bar confirm `AUTO: OFF → ON`, or `r` to resolve that PR manually. |
-| Corrupt state file | Logs show a persistence error and Prloom starts with defaults; the bad file is left untouched for inspection. |
-| All workers fail with "worktree creation failed" | Check repo hooks: a `post-checkout`/`pre-commit` hook whose backing binary vanished (e.g. generated by prek inside a since-deleted worktree) makes `git worktree add` exit 127. Prloom disables hooks for its *own* git operations and verifies HEAD, and treats such failures as uncounted infrastructure failures with automatic retry on later polls — but the agent's own commits may still trip the broken hook. Repair the hooks in the main checkout (e.g. re-run `prek install` / reinstall dependencies). |
-| Leftover worktree directories under the data dir | Agent-installed `node_modules` trees can exceed Windows MAX_PATH; cleanup is best-effort. In the TUI, the In Progress → Worktrees pane classifies leftovers (orphan / missing); press `C` and confirm `y` to unregister and delete them long-path-aware. Or delete the (already unregistered) directory manually with a `\\?\`-aware tool during a quiet moment. |
+| Full-screen "Repository error" | Not in a git clone, or no `upstream`/`origin` GitHub remote. `cd` into a clone (or pass `--cwd`); press `r` to retry discovery. |
+| `STATE STALE` banner | The last `gh` poll failed — dispatch is paused by design. Check `gh auth status`, network, and rate limits in Logs. |
+| "head repository is not writable" | You lack write permission on the PR's head repository (common for forks); Prloom will never dispatch such a PR. |
+| Actionable PR never auto-queues | Auto-resolve is probably OFF — check the header banner, press `A` (or `a` on the Dashboard, or use Settings row 1), or press `r` to resolve manually. |
+| "budget exhausted" | The automatic rounds for this episode are used up. Press `r` for a manual extra round (still gated), or wait for the PR to settle clean (*Waiting Merge*), which ends the episode. |
+| Worker never starts, queue grows | Concurrency cap reached, or revalidation keeps failing/settling — see In Progress and Logs for the exact gate reason. |
+| Dependency shown as missing | Install `git`, `gh`, or `opencode` and authenticate with `gh auth login`; see the exact probe error in Logs/Settings. |
+| Corrupt state file | The load error is logged in Logs and Prloom starts with defaults instead of panicking. Fix or delete the `state.json` noted in the log entry. |
+| All workers fail with "worktree creation failed" | A repo hook (e.g. `post-checkout`) whose backing binary has vanished can make `git worktree add` exit 127. Prloom disables hooks for its own git operations and verifies HEAD, and treats failures as uncounted infrastructure failures with retry on later polls — but the worker agent's own commits may still trip the broken hook. Repair the hooks in the main checkout (e.g. re-run `prek install`). |
+| Leftover worktree directories | Agent-installed `node_modules` trees can exceed Windows path limits; cleanup can be slow. In the In Progress → Worktrees pane, leftovers are classified (orphan / missing); press `C` and confirm `y` to unregister and delete them. |
+
+## Windows notes
+
+Process-tree termination uses `taskkill /T` on Windows (and signals the
+worker's pid directly elsewhere); paths follow `%LOCALAPPDATA%`; commands
+never go through a shell, so paths with spaces are safe. The terminal is
+restored on exit and via a panic hook.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

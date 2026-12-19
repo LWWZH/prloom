@@ -1,166 +1,135 @@
 # Prloom — agent instructions
 
-Rust single-binary TUI (`src/main.rs`, no lib crate) that tracks the
-current user's (`@me`) open GitHub PRs and dispatches isolated OpenCode
-workers into per-PR git worktrees. README.md has product semantics;
-this file only records repo-specific traps and exact commands.
+Single-binary Rust TUI (`src/main.rs`; no lib crate) tracking `@me`'s open GitHub PRs
+and dispatching isolated OpenCode workers into per-PR git worktrees. Code comments cite
+a `spec §…` not in this repo — treat comments + tests as the spec.
 
 ## Commands
 
 ```bash
-cargo fmt --check        # rustfmt (edition 2021)
+cargo fmt --check            # rustfmt (edition 2021)
 cargo check
-cargo test               # in-module unit tests + tests/smoke.rs (2, via CARGO_BIN_EXE_prloom)
-cargo test <name-substr> # single test, e.g. cargo test settling_blocks
+cargo test                   # 94 in-module unit tests + tests/smoke.rs (2, via CARGO_BIN_EXE_prloom)
+cargo test <name-substr>     # single test, e.g. cargo test settling_blocks
 cargo clippy --all-targets   # must stay warning-free
-cargo build --release    # target/release/prloom.exe; --cwd <repo> overrides tracked repo
+cargo build --release        # target/release/prloom[.exe]; only CLI arg is --cwd <repo>
 ```
 
-No CI, no lint config beyond rustfmt/clippy defaults. `Cargo.toml`:
-edition 2021, `rust-version = "1.82"` (MSRV) while the dev toolchain
-here is 1.100.1 — post-1.82 std APIs compile locally without warning,
-so check the MSRV before using recent APIs. `tempfile = "3"` is a
-dev-dependency only.
+No CI or lint config beyond rustfmt/clippy defaults (no `rust-toolchain`/`opencode.json`
+in repo). MSRV trap: `rust-version = "1.82"` but dev toolchain is 1.100.1 — recent std APIs
+compile locally without warning, so check the MSRV before using them. Runtime externals
+(`git`, authenticated `gh` with `repo` scope, `opencode`) are not installed/authenticated
+by the app; missing deps still start the TUI (banner + Logs) so the problem is inspectable.
 
-## Architecture (non-obvious wiring)
+## Architecture
 
-- `domain/` — pure PR/check/review model + `evaluate()` (no IO).
-- `tracking/engine.rs` — pure state machine. **Single dispatch gate:**
-  `decide()` is the only place that may authorize a dispatch; auto and
-  manual paths must both go through it. Episode budgets, signature
-  dedup, settlement gate, carry-over all live here — change semantics
-  here first, with tests in the same file.
-- `app.rs` — event loop orchestrating refresh → decide → queue →
-  revalidate → worker. Async tasks report via channels; never block
-  the draw loop on IO.
-- **Auto-resolve toggle** (`Settings.auto_resolve_enabled`, persisted,
-  default OFF; `A` works on every tab, lowercase `a` is a
-  Dashboard-only alias — Logs' `a` still means "show all logs" — or
-  Settings row 0): plumbed via `DecideCtx` to
-  all three `decide()` sites in `app.rs` (refresh, revalidation,
-  manual). The gate sits in `decide()`'s Auto branch *after*
-  settlement/episode transitions, so OFF still progresses
-  bookkeeping, manual `r` is unaffected, running workers drain, and
-  queued auto workers drop at the revalidation `decide()` (not
-  counted). Don't gate only at enqueue/refresh (in-flight
-  revalidations would slip through) or purge the queue directly
-  bypassing `decide()`; toggling must not reset budgets or
-  `suppress_signature`. Settings rows are coupled across
-  `draw_settings` rows, the `adjust_setting` match, and the
-  `.min(4)` selection clamp in `app.rs` — change all three together.
-  `r`/`A` are handled globally in `handle_key` before tab dispatch
-  (after the search/modal/prep guards, which answer action keys with
-  a status instead of silently dropping them); all feedback goes
-  through `set_status` (info expires after `STATUS_INFO_TTL`, ⚠
-  persists) and renders in the dedicated status-bar row
-  (`draw_status_bar` in `ui/mod.rs`) — don't stuff it back into the
-  header line, where it was clipped off narrow terminals.
+- `domain/` — pure PR/check/review model + `evaluate()` (no IO; caller supplies `@me`;
+  fixtures in `domain::test_support`).
+- `tracking/engine.rs` — pure state machine. **Single dispatch gate:** `decide()` is the
+  only place that may authorize dispatch, and it also mutates episode/phase bookkeeping
+  (settlement, episode end/start, exhaustion, carry-over). Refresh-auto, revalidation
+  (`msg.source`), and manual-`r` paths in `app.rs` must all go through it — change dispatch
+  semantics here first, with tests in the same file.
+- `app.rs` — event loop: refresh → decide → queue → revalidate → worker. Prep/refresh/
+  revalidation/worker/worktree-scan/cleanup are spawned tasks reporting over channels
+  (`biased select!`); the 200 ms tick polls, expires status, refreshes the cached worktree
+  scan (~5 s), and clamps scrolls. Never do IO/git/`read_dir` in draw. `tracing` has no
+  subscriber — user-visible logs are the in-app `logs` deque (cap 2000); don't add a stdout
+  subscriber (corrupts the TUI).
+- **Auto-resolve toggle** (`Settings.auto_resolve_enabled`, persisted, default OFF; `A` on
+  every tab, lowercase `a` Dashboard-only alias — Logs' `a` = show-all — or Settings row 0):
+  plumbed via `DecideCtx` to all three `decide()` sites. The gate is in `decide()`'s Auto
+  branch *after* settlement/episode transitions, so OFF still progresses bookkeeping,
+  manual `r` is unaffected, running workers drain, queued auto workers drop at revalidation
+  `decide()` (not counted). Don't gate only at enqueue/refresh (in-flight revalidations slip
+  through) or purge the queue bypassing `decide()`; toggling must not reset budgets or
+  `suppress_signature`. Settings rows are coupled in four places: `draw_settings` rows vec
+  *and* its `Length(7)` block height, the `adjust_setting` match, and the `.min(4)` selection
+  clamp — change all together. In `handle_key` the guard order is load-bearing (Ctrl+C →
+  shutting_down → init_in_flight → search → cleanup modal → fatal error, where `r` = retry
+  discovery → `C` → `?`/`q`/tabs → help → global `r`/`A` → tab handlers); guards answer action
+  keys with `set_status` (⚠ persists, info expires after `STATUS_INFO_TTL`) instead of dropping
+  them, and feedback goes only in the status-bar row (`draw_status_bar`), never the header line.
 - `github/client.rs` — all GitHub access via `gh` only (no own auth).
-- `worker/` — `executor.rs` lifecycle (worktree → `opencode run` →
-  fallback commit/push → outcome event); `manager.rs` queue types +
-  `decide_outcome` (remote-SHA verdict). The executor spawns
-  `opencode` directly — that long-lived spawn bypasses `command.rs`
-  by design.
-- `command.rs` — the only place *short-lived* commands are spawned
-  (`CommandRunner` trait; `fake::FakeRunner` for tests). Exceptions:
-  the executor's `opencode` spawn above and `app.rs`'s browser
-  openers (`rundll32`/`open`/`xdg-open`).
+- `worker/` — `executor.rs` lifecycle (worktree → `opencode run --auto --format json` →
+  fallback commit/push → outcome event; long-lived spawn bypasses `command.rs` by design,
+  pipes drained by pumps aborted after 5 s); `manager.rs` queue types + `decide_outcome`.
+- `command.rs` — only place *short-lived* commands spawn (`CommandRunner`; `FakeRunner` for
+  tests, keyed by exact program name only — no per-arg/cwd variation). Exceptions: executor's
+  `opencode` spawn, `kill_process_tree` (`taskkill /T`), `app.rs` browser openers.
 
-## Hard-won operational facts (do not regress)
+## Hard-won facts (do not regress)
 
-- **GitHub GraphQL gateway flakes out (502/504) on heavy queries** for
-  large repos (measured: 64-PR repo). Bulk refresh therefore uses
-  three split list queries (A/B/checks) merged by PR number plus
-  **batched detail queries** (8 PRs per alias-batched request,
-  `detail_query_batch`), with per-call retry (3×, backoff) on
-  502/503/504. Do not reintroduce one combined mega-query, and do
-  not fetch details one-PR-per-request in the bulk path. A failed
-  B/checks sub-query degrades rows to `details_ok=false`
-  (display-only, never dispatched) instead of failing the poll.
-  `gh pr list --json` has no review threads — threads/permissions
-  come only from the GraphQL detail query.
-- **Repo hooks can veto worktree creation.** A repo `post-checkout`
-  hook whose binary vanished (e.g. prek generated inside a deleted
-  worktree) makes `git worktree add` exit 127 despite a complete
-  checkout. Prloom's own git ops therefore pass
-  `-c core.hooksPath=<empty dir>` (see `no_hooks_args` in
-  `git/worktree.rs`) and verify HEAD instead of trusting exit codes.
-  Keep new Prloom-issued git mutations on that pattern.
-- **Worktree deletion is slow and can lock.** Interrupted adds leave
-  worktrees `locked` (reason "initializing") needing `remove -f -f`;
-  agent-installed `node_modules` trees have >260-char paths needing
-  verbatim `\\?\` deletion. Never delete worktree dirs inline on
-  async/startup paths — unregister synchronously, delete in
-  `spawn_blocking` background (recovery writes `logs/cleanup.log`).
-- **Round counting:** a round counts only when OpenCode actually
-  spawns (`WorkerEvent::RoundStarted` → `record_round_started`).
-  Worktree/spawn failures are uncounted `InfraFailed` and must not
-  set the dedup suppression flag; crash/no-change/cancel outcomes
-  must suppress same-signature auto-redispatch. On startup, recovered
-  interrupted workers from a previous run also get
-  `suppress_signature` set at load (`try_discover`) so a restart
-  cannot tight-loop the identical dispatch.
-- **Worker prompt is contractually minimal**: only PR number +
-  actionable categories (`worker/prompt.rs`). Never interpolate CI
-  logs, review text, or any GitHub-derived strings into the prompt
-  or push targets — external text is untrusted input.
-- **Push safety:** target is always PR head repo + head ref via a
-  URL derived from the chosen remote's transport style; never the
-  base branch, never force-push. Success is judged by remote head
-  SHA (`decide_outcome`), not the agent exit code.
-- **Shutdown & worktree cleanup:** quit only via `App::request_quit`
-  (`q` + Ctrl+C unified; never set `should_quit` directly) — running
-  workers get `cancel=true`, the queue is dropped, and the loop
-  waits for `Finished` events up to `SHUTDOWN_GRACE` (30s) before
-  tree-killing tracked PIDs (`WorkerInfo.pid`, recorded at
-  `RoundStarted`). The In Progress worktree pane is fed by a cached
-  async scan (`WorktreeScanMsg`, ~5s cadence + on-demand) merged
-  with live workers in `worktree_rows()` — never `read_dir`/git in
-  draw. Cleanup key is uppercase `C` (lowercase `c` = Dashboard
-  Conflict filter / In-Progress cancel alias); candidates are
-  `Orphan` + `RegisteredMissing` rows only — running and
-  pending-delete (`pending_deletes`, retired by the executor's
-  `WorktreeDeleted` event) paths are always excluded, and the
-  staged list is re-filtered at execute time.
-- **Startup UX:** no splash — the real dashboard renders from the
-  first frame while preparation (deps → discover → recovery
-  unregister → auth, as a spawned task running `init()` on a scratch
-  `App` sharing the `prep_progress` Arc, merged back via
-  `apply_prep_outcome` — a storage-root change there clears the
-  cached worktree snapshot, `pending_deletes`, and staged cleanup)
-  and every PR fetch (staged `FetchProgress` from `fetch_open_prs`)
-  show progress in a collapsible banner under the header. Don't move
-  init back before alternate-screen or block the draw loop awaiting
-  prep/retry; recovery must stay fast (see background deletion
-  above) or the banner looks hung. Quit before repo discovery must
-  not `save_state()` (global storage root would be clobbered).
+- **GraphQL gateway flakes (502/503/504, truncated bodies) on heavy queries** (64-PR repo
+  measured). Bulk refresh uses three split list queries (A required; B/checks degrade) merged
+  by PR number + **batched details (8 PRs/request, `detail_query_batch`)**, retrying transient
+  errors 3× (`is_retryable_gateway_error`; auth not retried). Don't reintroduce a mega-query
+  or one-PR-per-request details in the bulk path (targeted `fetch_pr` revalidation is the
+  exception). Failed/missing B/checks/details degrade a row to `details_ok=false`
+  (display-only, never dispatched); A failing fails the poll → stale. Threads/permissions
+  exist only in the GraphQL detail (`gh pr list --json` has none).
+- **Repo hooks can veto worktree creation** (vanished `post-checkout` binary → exit 127 after
+  a complete checkout). Prloom git mutations pass `-c core.hooksPath=<empty dir>`
+  (`no_hooks_args`, `git/worktree.rs`) and verify HEAD (with `FETCH_HEAD` fallback) instead of
+  trusting exit codes. The worker agent's own commits still run repo hooks.
+- **Worktree deletion is slow/locking:** interrupted adds stay `locked` ("initializing"),
+  needing `remove -f -f`; `node_modules` trees exceed MAX_PATH (verbatim `\\?\` deletion).
+  Unregister synchronously, delete in `spawn_blocking` background (`logs/cleanup.log`;
+  `WorktreeDeleted` after `Finished`). Scan matching uses `Path` equality (git emits `C:/…`,
+  Prloom `C:\…`, equal as paths) — don't string-compare.
+- **Round counting:** only an actual OpenCode spawn counts (`RoundStarted` →
+  `record_round_started`). Worktree/spawn failures are uncounted `InfraFailed` (no dedup
+  suppression); crash/no-change/cancel/push-reject suppress same-signature auto-redispatch.
+  Startup recovery sets `suppress_signature` for interrupted workers (`try_discover`).
+- **Settlement timeout is warn-only:** it logs once per episode but never opens the gate —
+  no dispatch (auto/manual) until new-head checks are terminal AND mergeable != UNKNOWN.
+- **Worker prompt is contractually minimal** (PR number + categories only, `worker/prompt.rs`):
+  never interpolate CI logs/review/GitHub text into prompt or push targets (untrusted input).
+- **Push safety:** always PR head repo+ref via transport-preserving `push_url`
+  (`git/repository.rs`); never base branch, never force-push. Verdict is remote head SHA
+  (`decide_outcome`), not the agent exit code.
+- **Shutdown/cleanup:** quit only via `request_quit` (`q`/Ctrl+C; never set `should_quit`
+  directly; second quit forces). It cancels running workers, drops the queue, and waits for
+  `Finished` up to `SHUTDOWN_GRACE` (30 s) before tree-killing `WorkerInfo.pid`s. Worktree
+  pane rows come from a cached async scan merged with live workers (`worktree_rows()`) —
+  never disk in draw. Uppercase `C` (lowercase `c` = Conflict filter/cancel alias) scans
+  `for_cleanup` then needs `y` (any other key cancels the modal); candidates are Orphan +
+  RegisteredMissing only, re-filtered at execute time against running + `pending_deletes`.
+- **Startup:** dashboard renders from frame 1; prep (deps → discover → recovery → auth) runs
+  on a scratch `App` sharing the `prep_progress` Arc, merged via `apply_prep_outcome` (a
+  storage-root change clears cached scan/`pending_deletes`/staged cleanup/modal), PR fetches
+  report staged `FetchProgress` — all in the banner. Don't block the draw loop on prep/retry
+  or slow recovery with inline deletion. Quit before discovery must not `save_state()`
+  (run loop guards saves with `repo.is_some()`; global root would be clobbered).
+- **UI traps:** measure/truncate/wrap with `text_width()` (`unicode-width`; CJK = 2), never
+  `len()`/`chars().count()`. Compact chrome below h<30/w<100–140; non-compact header needs
+  **4 rows** (3 clipped line 2: Refresh/AUTO/Deps); status-bar row always present; PR rows
+  drop columns by width so status/checks survive 80×24. The `checking_deps` guard is
+  duplicated in `header()`/`tab_bar()` to suppress false MISSING/badges while probing — keep
+  in sync. Scrolling: `PAGE_STEP=10` is a constant; `End` sets sentinels (10_000 help/details)
+  that the tick's `clamp_scrolls()` and draw's `max_offset` normalize — keep
+  `help_total_lines()`/`detail_line_count()` in sync with draw, pre-wrap Help via
+  `wrap_to_lines` (ratatui Paragraph wrap+scroll strands the last lines), and reset
+  `detail_scroll` on selection/search/filter change. Dashboard paging scrolls expanded
+  Details instead of selection; Logs offset 0 = newest (Up *increases* it). Worker tail is
+  newest-last, capped at 60 — render from the end.
 
-## State & testing quirks
+## State & testing
 
-- Runtime state: `%LOCALAPPDATA%\Prloom\<host>\<owner>\<repo>\`
-  (`state.json` atomic tmp+rename, `logs/`, `worktrees/`).
-  `data_root()` falls back to `./.prloom-data/` (gitignored) when
-  neither `LOCALAPPDATA` nor a home dir is set. Loading a corrupt
-  state file must error into Logs, never panic.
-- **New persisted `Settings` fields need `#[serde(default)]` (or
-  `#[serde(default = ...)]`)** matching `Default` (for
-  `auto_resolve_enabled`, whose `Default` is `false`, plain
-  `#[serde(default)]` already gives `false` for a missing field; a
-  field defaulting to `true` needs a named fn returning `true`). And
-  `SCHEMA_VERSION` is exact-match — bumping it makes every existing
-  file fail to load (trackers/settings lost), so prefer serde
-  defaults over a bump.
-- Core logic is testable without network: drive `tracking::engine`
-  with `domain::test_support` snapshots; external commands via
-  `command::fake::FakeRunner`. `app.rs` tests must use the
-  `test_app()` helper (tempdir `Storage`) — toggle/adjust paths call
-  `save_state()`, which would otherwise write the real
-  `%LOCALAPPDATA%\Prloom` state file. Integration tests can only use
-  the binary (`CARGO_BIN_EXE_prloom`) — there is no lib target.
-- Live verification against a real repo dispatches real workers
-  that push to real fork branches. Only launch in a repo the user
-  designated, and terminate by killing worker children first, then
-  the Prloom process; clean leftover worktree registrations with
-  `git worktree remove -f -f` + `git worktree prune`.
-- This is a binary crate: new modules must be declared in `main.rs`;
-  unused-code warnings fail the clippy gate above.
+- State root: `%LOCALAPPDATA%\Prloom\<host>\<owner>\<repo>\` (else `~/.local/share/prloom/`,
+  else gitignored `./.prloom-data/`): `state.json` (atomic tmp+rename), `logs/`, `worktrees/`.
+  Corrupt state must error into Logs, never panic.
+- **New fields on any persisted struct (`Settings`, `TrackerState`, `PersistedState`,
+  `WorkerRecord`) need `#[serde(default)]` matching `Default`** (named fn if default is
+  `true`) or old state files fail to load wholesale. `SCHEMA_VERSION` is exact-match — bumping
+  loses all existing trackers/settings; prefer serde defaults. `Settings::sanitize()` clamps
+  hand-edited values on load/adjust.
+- Test without network: `tracking::engine` + `domain::test_support`; commands via
+  `FakeRunner`. `app.rs` key/adjust tests must use `test_app()` (tempdir `Storage` — keep the
+  `TempDir` alive) + `press_key`, else `save_state()` writes real `%LOCALAPPDATA%` state. UI
+  layout tests use `rendered_frame`/`rendered_row` (TestBackend) — assert at 80×24 and tiny
+  sizes. Integration tests get only the binary (`CARGO_BIN_EXE_prloom`); new modules go in
+  `main.rs` (binary crate, no lib).
+- Live runs against a real repo dispatch real workers that push to real fork branches —
+  only in a user-designated repo; kill worker children first, then Prloom, and clean
+  leftovers with `git worktree remove -f -f` + `prune`.
