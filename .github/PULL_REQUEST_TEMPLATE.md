@@ -16,5 +16,5 @@
 ## Impact notes
 
 <!-- Anything reviewers should know: persisted-state schema changes
-     (new fields need #[serde(default)]), MSRV changes, dispatch-gate or
+     (new fields need #[serde(default)]), rust-version changes, dispatch-gate or
      push-safety implications. Write "none" if not applicable. -->

@@ -7,7 +7,8 @@ updates:
       day: "monday"
     open-pull-requests-limit: 5
     # One grouped PR per week keeps the queue reviewable; if a bump raises
-    # the effective MSRV, the MSRV CI job fails and the group can be split.
+    # a dependency's rust_version above the declared floor, CI fails and
+    # the group can be split.
     groups:
       dependencies:
         patterns: ["*"]
@@ -19,6 +20,6 @@ updates:
       day: "monday"
     open-pull-requests-limit: 5
     ignore:
-      # The @1.88 ref pins the MSRV toolchain in ci.yml; it is not an
-      # action version to bump. (@stable tracks latest by itself.)
+      # The @1.100 ref pins the declared Rust version in ci.yml; it is
+      # not an action version to bump. (@stable tracks latest by itself.)
       - dependency-name: "dtolnay/rust-toolchain"

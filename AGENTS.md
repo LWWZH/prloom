@@ -16,11 +16,13 @@ cargo build --release        # target/release/prloom[.exe]; only CLI arg is --cw
 ```
 
 CI (`.github/workflows/ci.yml`) runs fmt (Linux only), clippy `-D warnings`, and tests on
-Ubuntu/Windows/macOS, plus an MSRV job on Ubuntu. No `rust-toolchain`/`opencode.json` in repo.
-MSRV trap: `rust-version = "1.88"` (driven by locked deps — clap_builder/tokio need 1.85,
-darling needs 1.88; verify via `cargo metadata` when updating `Cargo.lock`) but the dev
-toolchain is 1.100.1 — recent std APIs compile locally without warning, so check the MSRV
-before using them, and keep the CI MSRV job green. Runtime externals
+Ubuntu/Windows/macOS, plus a declared-version job on Ubuntu. No `rust-toolchain`/`opencode.json`
+in repo. Rust-version policy: **latest stable only** — `rust-version = "1.100"` and older Rust
+is unsupported (the locked deps would build on 1.88+, but the floor is deliberately latest; bump
+the pin in `Cargo.toml` + `ci.yml` together, and keep `rust-version` ≥ every locked dep's
+`rust_version` per `cargo metadata`). The dev toolchain is 1.100.1, matching the floor, so new
+std APIs are usable only if they exist in the declared version — keep the pinned CI job green.
+Runtime externals
 (`git`, authenticated `gh` with `repo` scope, `opencode`) are not installed/authenticated
 by the app; missing deps still start the TUI (banner + Logs) so the problem is inspectable.
 

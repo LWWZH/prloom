@@ -8,7 +8,8 @@ complete contributor reference in the repo.
 
 ## Prerequisites
 
-- **Rust ≥ 1.88** (the declared MSRV; CI verifies it). Newer stable works.
+- **Latest stable Rust (currently ≥ 1.100)** — Prloom tracks latest stable
+  only; older versions are not supported. CI verifies the declared floor.
 - To *run* the app against a real repository you also need `git`, an
   authenticated `gh` (`gh auth login`, needs the `repo` scope), and
   `opencode` on `PATH`. **Tests need none of these and no network.**
@@ -33,7 +34,7 @@ cargo build --release        # target/release/prloom[.exe]; only arg is --cwd
 ```
 
 CI (`.github/workflows/ci.yml`) runs fmt + clippy (`-D warnings`) + tests on
-Ubuntu, Windows, and macOS, plus a dedicated MSRV (1.88) test job on Ubuntu.
+Ubuntu, Windows, and macOS, plus a dedicated declared-version (1.100) test job on Ubuntu.
 Run the same commands locally before opening a PR.
 
 ### Testing gotchas
@@ -69,16 +70,18 @@ Run the same commands locally before opening a PR.
   `WorkerRecord`): new fields need `#[serde(default)]` matching `Default`
   so old `state.json` files still load. Don't bump `SCHEMA_VERSION`
   lightly — it discards existing trackers/settings.
-- **MSRV:** `rust-version` in `Cargo.toml` must stay ≥ the maximum
-  `rust_version` of the locked dependencies. When updating `Cargo.lock`,
-  check with `cargo metadata --format-version 1` and bump together.
+- **Rust version:** `rust-version` in `Cargo.toml` is the latest stable
+  (policy: older Rust unsupported). It must stay ≥ the maximum
+  `rust_version` of the locked dependencies — check with
+  `cargo metadata --format-version 1` when updating `Cargo.lock` — and
+  bump it (with the CI pin) whenever you adopt a newer Rust release.
 
 ## Pull requests
 
 - Branch from `main`, keep commits focused, and use short imperative
   subjects (a prefix like `fix:`, `feat:`, or `docs:` is welcome).
 - Fill in the PR template: what changed, how you tested it, and any
-  state-schema or MSRV impact.
+  state-schema or rust-version impact.
 - Make sure `cargo fmt --check`, `cargo clippy --all-targets`, and
   `cargo test` pass locally — CI enforces the same.
 - **Never run Prloom live against a real repository from tests or CI.**

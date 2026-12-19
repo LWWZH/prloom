@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/LWWZH/prloom/actions/workflows/ci.yml/badge.svg)](https://github.com/LWWZH/prloom/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)
+![Rust](https://img.shields.io/badge/rust-1.100%2B-orange.svg)
 
 Track your own open GitHub PRs and dispatch isolated OpenCode workers to fix
 actionable problems.
@@ -231,10 +231,10 @@ GitHub wins over local memory.
 
 ## Development
 
-Requires Rust **1.88+** (edition 2021; `rust-version = "1.88"` in
-`Cargo.toml`, verified by a dedicated CI job — the locked dependencies
-drive the MSRV, so recheck it when updating `Cargo.lock`, and avoid newer
-std APIs than the declared MSRV):
+Requires the latest stable Rust (**1.100+**, edition 2021;
+`rust-version = "1.100"` in `Cargo.toml`, verified by a dedicated CI job).
+Prloom tracks latest stable only — older Rust versions are not supported,
+so bump `rust-version` (and the CI pin) with each Rust release you adopt:
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines and
 testing gotchas. Commands:
