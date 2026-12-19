@@ -9,15 +9,18 @@ a `spec §…` not in this repo — treat comments + tests as the spec.
 ```bash
 cargo fmt --check            # rustfmt (edition 2021)
 cargo check
-cargo test                   # 94 in-module unit tests + tests/smoke.rs (2, via CARGO_BIN_EXE_prloom)
+cargo test                   # 100 in-module unit tests + tests/smoke.rs (2, via CARGO_BIN_EXE_prloom)
 cargo test <name-substr>     # single test, e.g. cargo test settling_blocks
 cargo clippy --all-targets   # must stay warning-free
 cargo build --release        # target/release/prloom[.exe]; only CLI arg is --cwd <repo>
 ```
 
-No CI or lint config beyond rustfmt/clippy defaults (no `rust-toolchain`/`opencode.json`
-in repo). MSRV trap: `rust-version = "1.82"` but dev toolchain is 1.100.1 — recent std APIs
-compile locally without warning, so check the MSRV before using them. Runtime externals
+CI (`.github/workflows/ci.yml`) runs fmt (Linux only), clippy `-D warnings`, and tests on
+Ubuntu/Windows/macOS, plus an MSRV job on Ubuntu. No `rust-toolchain`/`opencode.json` in repo.
+MSRV trap: `rust-version = "1.88"` (driven by locked deps — clap_builder/tokio need 1.85,
+darling needs 1.88; verify via `cargo metadata` when updating `Cargo.lock`) but the dev
+toolchain is 1.100.1 — recent std APIs compile locally without warning, so check the MSRV
+before using them, and keep the CI MSRV job green. Runtime externals
 (`git`, authenticated `gh` with `repo` scope, `opencode`) are not installed/authenticated
 by the app; missing deps still start the TUI (banner + Logs) so the problem is inspectable.
 
@@ -134,7 +137,10 @@ by the app; missing deps still start the TUI (banner + Logs) so the problem is i
   `TempDir` alive) + `press_key`, else `save_state()` writes real `%LOCALAPPDATA%` state. UI
   layout tests use `rendered_frame`/`rendered_row` (TestBackend) — assert at 80×24 and tiny
   sizes. Integration tests get only the binary (`CARGO_BIN_EXE_prloom`); new modules go in
-  `main.rs` (binary crate, no lib).
+  `main.rs` (binary crate, no lib). If smoke tests fail with `Os { code: 3, NotFound }` after
+  the checkout was moved, the test binary baked in a stale `CARGO_BIN_EXE_prloom` path —
+  force a rebuild (touch `tests/smoke.rs`); CI's fresh checkouts can't hit this, which is
+  also why CI must never cache `target/`.
 - Live runs against a real repo dispatch real workers that push to real fork branches —
   only in a user-designated repo; kill worker children first, then Prloom, and clean
   leftovers with `git worktree remove -f -f` + `prune`.

@@ -1,7 +1,27 @@
 # Prloom
 
+[![CI](https://github.com/LWWZH/prloom/actions/workflows/ci.yml/badge.svg)](https://github.com/LWWZH/prloom/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)
+
 Track your own open GitHub PRs and dispatch isolated OpenCode workers to fix
 actionable problems.
+
+**Status:** pre-1.0 (`0.1.x`) — APIs, settings, and state schema may change
+between minor releases.
+
+## Contents
+
+- [How it works](#how-it-works)
+- [Prerequisites](#prerequisites)
+- [Build & run](#build--run)
+- [TUI guide](#tui-guide)
+- [Configuration](#configuration)
+- [Data locations](#data-locations)
+- [Development](#development)
+- [Troubleshooting](#troubleshooting)
+- [Windows notes](#windows-notes)
+- [License](#license)
 
 Prloom is a single-binary Rust TUI. It polls GitHub for the open PRs authored
 by `@me` in a repository, evaluates each one, and — when auto-resolve is
@@ -211,8 +231,13 @@ GitHub wins over local memory.
 
 ## Development
 
-Requires Rust (edition 2021; `rust-version = "1.82"` in `Cargo.toml` — check
-the MSRV before using newer std APIs):
+Requires Rust **1.88+** (edition 2021; `rust-version = "1.88"` in
+`Cargo.toml`, verified by a dedicated CI job — the locked dependencies
+drive the MSRV, so recheck it when updating `Cargo.lock`, and avoid newer
+std APIs than the declared MSRV):
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines and
+testing gotchas. Commands:
 
 ```bash
 cargo fmt --check
@@ -275,3 +300,6 @@ restored on exit and via a panic hook.
 ## License
 
 Licensed under the [MIT License](LICENSE). Copyright (c) 2026 LWWZH.
+
+See also: [CONTRIBUTING.md](CONTRIBUTING.md) ·
+[SECURITY.md](SECURITY.md) · [CHANGELOG.md](CHANGELOG.md)

@@ -1,0 +1,26 @@
+name: Feature request
+description: Suggest an improvement for Prloom
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    attributes:
+      label: Problem
+      description: What are you trying to do that Prloom currently makes hard or impossible?
+    validations:
+      required: true
+
+  - type: textarea
+    attributes:
+      label: Proposed solution
+      description: How should it work? Include key bindings / settings you have in mind, if any.
+    validations:
+      required: true
+
+  - type: textarea
+    attributes:
+      label: Alternatives considered
+
+  - type: textarea
+    attributes:
+      label: Additional context

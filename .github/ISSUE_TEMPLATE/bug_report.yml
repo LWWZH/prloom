@@ -1,0 +1,43 @@
+name: Bug report
+description: Report a problem with Prloom
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    attributes:
+      label: Summary
+      description: What went wrong, in one or two sentences?
+    validations:
+      required: true
+
+  - type: textarea
+    attributes:
+      label: Steps to reproduce
+      description: The exact actions that trigger the problem (e.g. tabs pressed, PR state).
+    validations:
+      required: true
+
+  - type: textarea
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+
+  - type: textarea
+    attributes:
+      label: Actual behavior
+
+  - type: textarea
+    attributes:
+      label: Logs
+      description: |
+        Relevant entries from the Logs tab (press 3). Redact tokens,
+        private repository/PR content, and personal data.
+      render: text
+
+  - type: input
+    attributes:
+      label: Environment
+      description: "e.g. Prloom 0.1.0, Windows 11 / ubuntu 24.04 / macOS 15, Windows Terminal 80x24, git/gh/opencode versions (run `git --version`, `gh --version`, `opencode --version`)"
+    validations:
+      required: true

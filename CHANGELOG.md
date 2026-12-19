@@ -1,0 +1,43 @@
+# Changelog
+
+All notable changes to Prloom are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-19
+
+First public release.
+
+### Added
+
+- Single-binary Rust TUI that tracks your own open GitHub PRs (via the
+  `gh` CLI, no own auth) and shows them actionable-first on a Dashboard
+  with search, filter chips, and expandable details.
+- Actionable evaluation against the current head SHA: merge conflicts,
+  concluded-failing CI checks, changes-requested reviews, and unresolved
+  non-outdated review threads.
+- Single dispatch gate (`tracking::engine::decide`) with episode/round
+  budgets, signature deduplication, and a settlement gate (no new dispatch
+  until new-head checks are terminal and mergeable is known).
+- Isolated OpenCode workers per round: detached git worktree at the PR
+  head SHA, minimal one-pass prompt (PR number + categories only), commit
+  + push back to the PR's own head ref (never force-push, never the base
+  branch), outcome judged by remote head SHA.
+- Auto-resolve toggle (default **OFF**, press `A`), persisted per
+  repository, affecting only automatic dispatch.
+- Tabs for Dashboard, In Progress (running/queued workers, cancel with
+  `x`/`c`, worktree pane), Logs (in-app, newest-first, PR filter), and
+  Settings (saved immediately, clamped ranges).
+- Graceful quit that cancels running workers and drains them before exit;
+  `C` cleanup scan with confirmation for orphan/stale worktrees.
+- Per-repository persisted state under
+  `%LOCALAPPDATA%\Prloom\<host>\<owner>\<repo>\` (or the XDG / local
+  fallback), written atomically; startup recovery for interrupted workers.
+- Split, batched GitHub GraphQL polling resilient to gateway flakes;
+  degraded rows are display-only and never dispatched.
+
+[Unreleased]: https://github.com/LWWZH/prloom/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/LWWZH/prloom/releases/tag/v0.1.0
