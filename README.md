@@ -85,14 +85,14 @@ Four tabs (keys `1`–`4` or Tab):
 
 | Tab | Purpose |
 |---|---|
-| Dashboard | @me open PRs, filter chips (All, Needs Attention, CI Failed, Conflict, Pending Review, Waiting, Mergeable, Draft, In Progress — combinable, Space clears), `/` search (number/title/head/base), ↑↓ select, Enter details, `r` manual Resolve (same gates as auto), `A`/`a` toggle auto-resolve (header shows AUTO ON/OFF; status bar confirms the change), `f` refresh, `o` open PR |
-| In Progress | Running + queued workers, round/source/stage/duration, log paths, output tail; `x` cancels (queued: not counted; running: counted + same-signature suppressed); `r`/`A` also work here. The Worktrees pane lists every Prloom-managed worktree (running / deleting / orphan / registered-but-missing) |
-| Logs | Newest-first event log; `p` filter to selected PR, `a` all; `r`/`A` also work here |
+| Dashboard | @me open PRs (actionable first; rows color-coded by status/checks/review, columns drop out on narrow terminals), filter chips (All, Needs Attention, CI Failed, Conflict, Pending Review, Waiting, Mergeable, Draft, In Progress — combinable, Space clears), `/` search (number/title/head/base), ↑↓ select, PgUp/PgDn page, Home/End first/last, Enter details (PgUp/PgDn scroll the expanded pane), `r` manual Resolve (same gates as auto), `A`/`a` toggle auto-resolve (header shows AUTO ON/OFF; status bar confirms the change), `f` refresh, `o` open PR |
+| In Progress | Running + queued workers, round/source/stage/duration, log paths, latest output tail (Enter toggles a taller full-tail pane); `x` cancels (queued: not counted; running: counted + same-signature suppressed); `r`/`A` also work here. The Worktrees pane lists every Prloom-managed worktree (running / deleting / orphan / registered-but-missing) |
+| Logs | Newest-first event log with position/scrollbar; ↑↓/PgUp/PgDn scroll, Home = newest, End = oldest; `p` filter to selected PR, `a` all; `r`/`A` also work here |
 | Settings | Auto-resolve on/off (OFF; ←→/Enter toggles), worker concurrency (3), auto round limit (3), poll interval (15s), settlement timeout (30m) — adjustable with ←→, saved immediately; read-only repo/remote/paths/dependency status |
 
-The status bar under the tab bar confirms every action — AUTO ON↔OFF transitions, queued or refused resolves (with the gate reason), worker starts, and keys pressed while not ready. Info messages fade after ~10s; ⚠ warnings stick until replaced.
+The status bar under the tab bar confirms every action — AUTO ON↔OFF transitions, queued or refused resolves (with the gate reason), worker starts, and keys pressed while not ready. Info messages fade after ~10s; ⚠ warnings stick until replaced. Tab badges surface problems without switching tabs: needs-attention count on Dashboard, warn/error count on Logs, and `!` on Settings while a dependency is missing. The layout adapts to small terminals (compact header/footer, wrapped filter chips at 80×24).
 
-`?` shows in-app help. `q` or Ctrl+C quits (terminal is always restored): running workers are
+`?` shows in-app help (↑↓/PgUp/PgDn scroll it, Esc or `?` closes it). `q` or Ctrl+C quits (terminal is always restored): running workers are
 cancelled first — their OpenCode process trees are stopped and outcomes recorded — queued
 workers are dropped, and Prloom exits once they report back (press `q` again to force
 immediate exit). `C` (on any tab) scans Prloom worktrees and, after a `y` confirmation,

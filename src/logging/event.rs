@@ -32,19 +32,6 @@ impl LogEntry {
         self.details = Some(details.into());
         self
     }
-    pub fn render(&self) -> String {
-        let lvl = match self.level {
-            LogLevel::Info => "INFO",
-            LogLevel::Warn => "WARN",
-            LogLevel::Error => "ERROR",
-        };
-        let pr = self.pr.map(|n| format!("#{n} ")).unwrap_or_default();
-        format!(
-            "[{}] {lvl} {pr}{}",
-            self.ts.format("%H:%M:%S"),
-            self.message
-        )
-    }
 }
 
 #[allow(clippy::too_many_arguments)]

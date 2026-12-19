@@ -6,9 +6,13 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{
+        Block, Borders, Clear, Gauge, HighlightSpacing, List, ListItem, ListState, Paragraph,
+        Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
+    },
     Frame,
 };
+use unicode_width::UnicodeWidthChar;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -55,14 +59,109 @@ fn styled_block(title: &str) -> Block<'_> {
         ))
 }
 
+/// Display width of `s` (CJK chars count 2, unlike `chars().count()`).
+fn text_width(s: &str) -> usize {
+    s.chars().map(|c| c.width().unwrap_or(0)).sum()
+}
+
+/// Truncate to at most `max` display columns, with an ellipsis when
+/// `max` leaves room for one.
 fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else if max > 3 {
-        format!("{}...", s.chars().take(max - 3).collect::<String>())
-    } else {
-        s.chars().take(max).collect()
+    if max == 0 {
+        return String::new();
     }
+    if text_width(s) <= max {
+        return s.to_string();
+    }
+    let budget = if max > 3 { max - 3 } else { max };
+    let mut out = String::new();
+    let mut used = 0usize;
+    for c in s.chars() {
+        let w = c.width().unwrap_or(0);
+        if used + w > budget {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    if max > 3 {
+        out.push_str("...");
+    }
+    out
+}
+
+const FETCHING_LABEL: &str = "Fetching PRs…";
+
+/// Greedy word-wrap `text` to `width` display columns. Used where an
+/// exact line count matters for scroll clamping (the help modal).
+fn wrap_to_lines(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(10);
+    let mut out: Vec<String> = Vec::new();
+    for logical in text.lines() {
+        if logical.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut line = String::new();
+        for word in logical.split_whitespace() {
+            let w = text_width(word);
+            if w > width {
+                if !line.is_empty() {
+                    out.push(std::mem::take(&mut line));
+                }
+                let mut rest = word;
+                while text_width(rest) > width {
+                    let cut = truncate(rest, width + 1).trim_end_matches("...").len();
+                    let cut = if cut == 0 { width } else { cut };
+                    out.push(rest[..cut].to_string());
+                    rest = &rest[cut..];
+                }
+                line = rest.to_string();
+                continue;
+            }
+            if line.is_empty() {
+                line = word.to_string();
+            } else if text_width(&line) + 1 + w <= width {
+                line.push(' ');
+                line.push_str(word);
+            } else {
+                out.push(std::mem::take(&mut line));
+                line = word.to_string();
+            }
+        }
+        out.push(line);
+    }
+    out
+}
+
+/// Vertical scrollbar pinned to the right edge of `area` (the block
+/// area; the bar overlays the border column, ratatui-style).
+fn draw_scrollbar(frame: &mut Frame, area: Rect, total: usize, offset: usize, viewport: usize) {
+    // Inset past the block's top/bottom borders so the thumb never
+    // overwrites the corners.
+    let area = if area.height > 2 {
+        Rect {
+            y: area.y + 1,
+            height: area.height - 2,
+            ..area
+        }
+    } else {
+        area
+    };
+    if total <= viewport || area.width == 0 || area.height == 0 {
+        return;
+    }
+    let mut state = ScrollbarState::new(total)
+        .position(offset)
+        .viewport_content_length(viewport);
+    frame.render_stateful_widget(
+        Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .track_symbol(Some("│")),
+        area,
+        &mut state,
+    );
 }
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -71,7 +170,7 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 /// preparation or a PR fetch is in flight. Replaces the old startup
 /// splash: the normal TUI renders from the first frame and this
 /// strip carries the stage, counts, elapsed time, and a bar.
-fn draw_banner(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_banner(frame: &mut Frame, app: &App, area: Rect, compact: bool) {
     let spinner = SPINNER[(app.tick % 10) as usize];
     let (title, line, percent) = if app.init_in_flight {
         let p = app.prep_snapshot();
@@ -99,12 +198,24 @@ fn draw_banner(frame: &mut Frame, app: &App, area: Rect) {
                 format!("{spinner} {}  ·  {}s", f.label(), f.elapsed_secs()),
                 f.percent(),
             ),
-            None => (" Fetching PRs ", format!("{spinner} 正在拉取 PR…"), 10),
+            None => (" Fetching PRs ", format!("{spinner} {FETCHING_LABEL}"), 10),
         }
     };
     let block = styled_block(title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    if compact {
+        // One interior row in compact chrome: text carries the
+        // percent instead of a separate gauge row.
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!("{line} · {percent}%"),
+                Style::default().add_modifier(Modifier::BOLD),
+            ))),
+            inner,
+        );
+        return;
+    }
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Length(1)])
@@ -143,30 +254,40 @@ pub fn draw(frame: &mut Frame, app: &App) {
     }
 
     let banner = app.banner_visible();
-    // header / tabs / status bar / [banner] / body / footer. The
-    // status row is always present (1 line, full width) so action
+    // Compact chrome on short/narrow terminals: 1-line footer instead
+    // of the 3-high block, and a 3-high banner (text only, no gauge).
+    // The status row is always present (1 line, full width) so action
     // feedback is never clipped behind the header line.
+    let compact = size.height < 30 || size.width < 100;
+    let footer_compact = size.height < 30 || size.width < 140;
+    let banner_h = if size.height < 30 { 3 } else { 4 };
+    let footer_h = if footer_compact { 1 } else { 3 };
+    // The header block needs 4 rows for its 2 text lines (3 rows
+    // silently clipped line 2 — Refresh/AUTO/Deps were invisible).
+    // Compact chrome merges it to one line in the usual 3 rows.
+    let header_h = if compact { 3 } else { 4 };
+    // header / tabs / status bar / [banner] / body / footer.
     let mut constraints = vec![
-        Constraint::Length(3),
+        Constraint::Length(header_h),
         Constraint::Length(1),
         Constraint::Length(1),
     ];
     if banner {
-        constraints.push(Constraint::Length(4));
+        constraints.push(Constraint::Length(banner_h));
     }
     constraints.push(Constraint::Min(5));
-    constraints.push(Constraint::Length(3));
+    constraints.push(Constraint::Length(footer_h));
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints(constraints)
         .split(size);
 
-    frame.render_widget(header(app), chunks[0]);
+    frame.render_widget(header(app, compact), chunks[0]);
     frame.render_widget(tab_bar(app), chunks[1]);
     draw_status_bar(frame, app, chunks[2]);
     let (body_idx, footer_idx) = if banner { (4, 5) } else { (3, 4) };
     if banner {
-        draw_banner(frame, app, chunks[3]);
+        draw_banner(frame, app, chunks[3], size.height < 30);
     }
     match app.tab {
         Tab::Dashboard => draw_dashboard(frame, app, chunks[body_idx]),
@@ -174,10 +295,10 @@ pub fn draw(frame: &mut Frame, app: &App) {
         Tab::Logs => draw_logs(frame, app, chunks[body_idx]),
         Tab::Settings => draw_settings(frame, app, chunks[body_idx]),
     }
-    frame.render_widget(footer(app), chunks[footer_idx]);
+    frame.render_widget(footer(app, footer_compact), chunks[footer_idx]);
 
     if app.help {
-        draw_help(frame, size);
+        draw_help(frame, app, size);
     }
     if app.show_cleanup_confirm {
         draw_cleanup_confirm(frame, app, size);
@@ -230,13 +351,13 @@ fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-fn header(app: &App) -> Paragraph<'_> {
+fn header(app: &App, compact: bool) -> Paragraph<'_> {
     let repo = app
         .repo
         .as_ref()
         .map(|r| r.repo.full())
         .unwrap_or_else(|| "-".into());
-    let me = app.me.as_deref().unwrap_or("@me");
+    let me = app.me.as_deref().unwrap_or("me");
     let needs = app
         .prs
         .iter()
@@ -247,7 +368,7 @@ fn header(app: &App) -> Paragraph<'_> {
         })
         .count();
     let refresh = if app.refresh_in_flight && app.last_refresh.is_none() {
-        "正在拉取 PR…".to_string()
+        FETCHING_LABEL.to_string()
     } else if app.stale {
         format!(
             "STALE (last ok {})",
@@ -256,7 +377,7 @@ fn header(app: &App) -> Paragraph<'_> {
                 .unwrap_or_else(|| "-".into())
         )
     } else if app.refresh_in_flight {
-        "正在刷新…".to_string()
+        "refreshing…".to_string()
     } else {
         format!(
             "updated {}",
@@ -266,7 +387,7 @@ fn header(app: &App) -> Paragraph<'_> {
         )
     };
     let running = app.workers.iter().filter(|w| w.status.is_running()).count();
-    let line1 = Line::from(vec![
+    let mut line1_spans: Vec<Span<'static>> = vec![
         Span::styled(
             format!("Prloom · {repo} · @{me} "),
             Style::default().add_modifier(Modifier::BOLD),
@@ -277,7 +398,7 @@ fn header(app: &App) -> Paragraph<'_> {
             app.settings.worker_concurrency,
             app.queue.len()
         )),
-    ]);
+    ];
     let auto_span = if app.settings.auto_resolve_enabled {
         Span::styled(
             "AUTO ON  ",
@@ -293,6 +414,14 @@ fn header(app: &App) -> Paragraph<'_> {
                 .add_modifier(Modifier::BOLD),
         )
     };
+    if compact {
+        // Single header line: counts + AUTO state. Refresh/deps
+        // detail lives in the banner, tab badges, and Settings.
+        line1_spans.push(Span::raw(" · "));
+        line1_spans.push(auto_span);
+        return Paragraph::new(Line::from(line1_spans)).block(styled_block(""));
+    }
+    let line1 = Line::from(line1_spans);
     let mut line2_spans = vec![Span::raw(format!("Refresh: {refresh}  ")), auto_span];
     let checking_deps =
         app.init_in_flight && matches!(app.prep_snapshot().stage, PrepStage::CheckingDeps);
@@ -319,8 +448,22 @@ fn header(app: &App) -> Paragraph<'_> {
 
 fn tab_bar(app: &App) -> Paragraph<'_> {
     let tabs = [Tab::Dashboard, Tab::InProgress, Tab::Logs, Tab::Settings];
+    let needs = app
+        .evaluations
+        .values()
+        .filter(|e| e.is_actionable())
+        .count();
+    let log_problems = app
+        .logs
+        .iter()
+        .filter(|e| !matches!(e.level, LogLevel::Info))
+        .count();
+    let checking_deps =
+        app.init_in_flight && matches!(app.prep_snapshot().stage, PrepStage::CheckingDeps);
+    let deps_missing = !checking_deps && !app.deps.all_present();
     let mut spans = Vec::new();
     for (i, t) in tabs.iter().enumerate() {
+        let active = *t == app.tab;
         let extra = match t {
             Tab::InProgress => format!(
                 " ({}/{})",
@@ -330,7 +473,7 @@ fn tab_bar(app: &App) -> Paragraph<'_> {
             _ => String::new(),
         };
         let label = format!(" [{}] {}{extra} ", i + 1, t.label());
-        let style = if *t == app.tab {
+        let style = if active {
             Style::default()
                 .fg(Color::Black)
                 .bg(Color::Cyan)
@@ -339,38 +482,72 @@ fn tab_bar(app: &App) -> Paragraph<'_> {
             Style::default().fg(Color::Gray)
         };
         spans.push(Span::styled(label, style));
+        // Attention badges: problems visible without visiting the tab.
+        let badge: Option<(String, Color)> = match t {
+            Tab::Dashboard if needs > 0 => Some((format!("!{needs} "), Color::Red)),
+            Tab::Logs if log_problems > 0 => Some((format!("⚠{log_problems} "), Color::Yellow)),
+            Tab::Settings if deps_missing => Some(("! ".to_string(), Color::Yellow)),
+            _ => None,
+        };
+        if let Some((text, color)) = badge {
+            let style = if active {
+                Style::default()
+                    .fg(color)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(color).add_modifier(Modifier::BOLD)
+            };
+            spans.push(Span::styled(text, style));
+        }
     }
     Paragraph::new(Line::from(spans))
 }
 
-fn footer(app: &App) -> Paragraph<'_> {
+fn footer(app: &App, compact: bool) -> Paragraph<'_> {
     let stale = if app.stale {
         " STATE STALE — auto dispatch paused "
     } else {
         ""
     };
-    let keys = if app.search_active {
-        "Search: type to filter · Enter/Esc to finish"
+    let (keys, short_keys) = if app.search_active {
+        (
+            "Search: type to filter · Enter/Esc to finish",
+            "Search · Enter/Esc done",
+        )
     } else {
         match app.tab {
-            Tab::Dashboard => "↑↓ select · Enter detail · r resolve · A/a auto on/off · f refresh · o open PR · / search · 1-4 tabs · ? help · C cleanup · q quit",
-            Tab::InProgress => "↑↓ select · r resolve · A auto on/off · x cancel worker · Enter toggle log · 1-4 tabs · ? help · C cleanup · q quit",
-            Tab::Logs => "↑↓ scroll · r resolve · A auto on/off · p filter by selected PR · a all logs · 1-4 tabs · ? help · C cleanup · q quit",
-            Tab::Settings => "↑↓ select · ←→ adjust · r resolve · A auto on/off · 1-4 tabs · ? help · C cleanup · q quit",
+            Tab::Dashboard => (
+                "↑↓ select · PgUp/Dn page · Enter detail · r resolve · A/a auto · f refresh · o open · / search · 1-4 tabs · ? help · C cleanup · q quit",
+                "↑↓ · Enter detail · r · A/auto · f · / · ? · q",
+            ),
+            Tab::InProgress => (
+                "↑↓ select · PgUp/Dn · r resolve · A auto · x cancel · Enter full log · 1-4 tabs · ? help · C cleanup · q quit",
+                "↑↓ · x cancel · Enter log · r · A · ? · q",
+            ),
+            Tab::Logs => (
+                "↑↓/PgUp/Dn scroll · Home/End · r resolve · A auto · p PR filter · a all · 1-4 tabs · ? help · C cleanup · q quit",
+                "↑↓ scroll · p · a · r · A · ? · q",
+            ),
+            Tab::Settings => (
+                "↑↓ select · ←→ adjust · r resolve · A auto · 1-4 tabs · ? help · C cleanup · q quit",
+                "↑↓ · ←→ adjust · A · ? · q",
+            ),
         }
     };
+    if compact {
+        return Paragraph::new(Line::from(Span::styled(
+            format!("{short_keys}{stale}"),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
     Paragraph::new(vec![
         Line::from(Span::styled(
             format!("{keys}{stale}"),
             Style::default().fg(Color::DarkGray),
         )),
         Line::from(Span::raw(format!(
-            "auto {} (A toggles; a on Dashboard) · poll {}s · auto rounds ≤{} · settling timeout {}m",
-            if app.settings.auto_resolve_enabled {
-                "ON"
-            } else {
-                "OFF"
-            },
+            "poll {}s · auto rounds ≤{} · settling timeout {}m",
             app.settings.poll_interval_seconds,
             app.settings.auto_round_limit,
             app.settings.settlement_timeout_minutes
@@ -390,13 +567,44 @@ const FILTERS: [Filter; 8] = [
     Filter::InProgress,
 ];
 
+fn filter_label(f: Filter, narrow: bool) -> &'static str {
+    if !narrow {
+        return f.label();
+    }
+    match f {
+        Filter::NeedsAttention => "Needs",
+        Filter::CiFailed => "CI",
+        Filter::Conflict => "Conflict",
+        Filter::PendingReview => "Review",
+        Filter::Waiting => "Wait",
+        Filter::Mergeable => "Merge",
+        Filter::Draft => "Draft",
+        Filter::InProgress => "Prog",
+    }
+}
+
 fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
+    let narrow = area.width < 100;
+    // Filter chips wrap to a second row when narrow (short labels
+    // usually keep it to one row at 80 cols). Details pane height is
+    // proportional to the body with a guaranteed list minimum.
+    let filters_h: u16 = if narrow { 2 } else { 1 };
+    let body_h = area.height.saturating_sub(filters_h + 4).max(3);
+    let detail_len: u16 = if app.detail_expanded {
+        ((area.height as usize * 11) / 20)
+            .max(7)
+            .min(body_h as usize) as u16
+    } else {
+        ((area.height as usize) / 3)
+            .clamp(6, 9)
+            .min(body_h as usize) as u16
+    };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(2),
+            Constraint::Length(filters_h),
             Constraint::Min(4),
-            Constraint::Length(if app.detail_expanded { 14 } else { 9 }),
+            Constraint::Length(detail_len),
         ])
         .split(area);
 
@@ -430,20 +638,32 @@ fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
         };
         let mark = if active { "*" } else { "" };
         spans.push(Span::styled(
-            format!(" [{}{mark}:{}] ", f.label(), count),
+            format!(" [{}{mark}:{}] ", filter_label(f, narrow), count),
             style,
         ));
     }
-    if !app.search.is_empty() {
+    if app.search_active {
+        spans.push(Span::styled(
+            format!(" /{}▌ ", app.search),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else if !app.search.is_empty() {
         spans.push(Span::styled(
             format!(" search:\"{}\" ", app.search),
             Style::default().fg(Color::Cyan),
         ));
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), chunks[0]);
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).wrap(Wrap { trim: false }),
+        chunks[0],
+    );
 
     let filtered = app.filtered_prs();
-    let width = chunks[1].width as usize;
+    // Inner width minus block borders (2) and the ">" highlight
+    // symbol column (2, always reserved).
+    let width = (chunks[1].width as usize).saturating_sub(4);
     let mut items: Vec<ListItem> = Vec::new();
     if filtered.is_empty() {
         let loading = app.prs.is_empty() && (app.refresh_in_flight || app.last_refresh.is_none());
@@ -451,7 +671,7 @@ fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
         items.push(ListItem::new(if app.init_in_flight {
             "Preparing… — progress shown in the banner above.".to_string()
         } else if loading {
-            format!("正在拉取 @me 的 Open PR{dots}（进度见上方 banner）")
+            format!("Fetching your open PRs{dots} (progress in the banner above)")
         } else if app.prs.is_empty() {
             "No open @me PRs found. Press f to refresh.".to_string()
         } else {
@@ -459,11 +679,7 @@ fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
         }));
     }
     for pr in &filtered {
-        items.push(ListItem::new(Line::from(Span::raw(row_text(
-            app,
-            pr,
-            width.saturating_sub(4),
-        )))));
+        items.push(ListItem::new(pr_row(app, pr, width)));
     }
     let mut state = ListState::default();
     if !filtered.is_empty() {
@@ -473,68 +689,212 @@ fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
         .block(styled_block(
             " Pull Requests (↑↓ · Enter detail · r resolve) ",
         ))
+        .highlight_symbol("> ")
+        .highlight_spacing(HighlightSpacing::Always)
         .highlight_style(
             Style::default()
+                .fg(Color::White)
                 .bg(Color::DarkGray)
                 .add_modifier(Modifier::BOLD),
         );
-    frame.render_stateful_widget(list, chunks[1], &mut state);
+    let list_area = chunks[1];
+    frame.render_stateful_widget(list, list_area, &mut state);
+    let list_offset = state.offset();
+    let list_viewport = list_area.height.saturating_sub(2) as usize;
+    draw_scrollbar(frame, list_area, filtered.len(), list_offset, list_viewport);
 
-    let detail = app
+    let detail_inner_w = (chunks[2].width as usize).saturating_sub(2);
+    let detail_inner_h = chunks[2].height.saturating_sub(2) as usize;
+    let lines: Vec<Line<'static>> = app
         .selected_pr()
-        .map(|p| detail_text(app, p))
-        .unwrap_or_else(|| "Select a PR…".to_string());
+        .map(|p| detail_lines(app, p, detail_inner_w))
+        .unwrap_or_else(|| vec![Line::from("Select a PR…")]);
+    let total = lines.len();
+    let max_offset = total.saturating_sub(detail_inner_h.max(1));
+    let offset = if app.detail_expanded {
+        app.detail_scroll.min(max_offset)
+    } else {
+        0
+    };
+    let title = if app.detail_expanded {
+        format!(" Details ({total} lines · PgUp/Dn scroll) ")
+    } else {
+        " Details ".to_string()
+    };
     frame.render_widget(
-        Paragraph::new(detail)
-            .block(styled_block(" Details "))
-            .wrap(Wrap { trim: false }),
+        Paragraph::new(lines)
+            .block(styled_block(&title))
+            .scroll((offset.min(u16::MAX as usize) as u16, 0)),
         chunks[2],
     );
+    draw_scrollbar(frame, chunks[2], total, offset, detail_inner_h);
 }
 
-fn row_text(app: &App, pr: &PullRequestSnapshot, width: usize) -> String {
-    let ev = app.evaluation_of(pr.number);
+fn status_style(status: &str) -> Style {
+    if status.starts_with("Needs Attention") {
+        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+    } else if status.starts_with("Settling") {
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD)
+    } else if status.starts_with("Mergeable") {
+        Style::default()
+            .fg(Color::Green)
+            .add_modifier(Modifier::BOLD)
+    } else if status.starts_with("Waiting") {
+        Style::default().fg(Color::Cyan)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    }
+}
+
+fn short_status(status: &str) -> &str {
+    if status.starts_with("Needs Attention") {
+        "Attention"
+    } else if status.starts_with("Settling Timeout") {
+        "Settling…"
+    } else if status.starts_with("Settling") {
+        "Settling"
+    } else if status == "Waiting ReReview" {
+        "ReReview"
+    } else if status == "Waiting Merge" {
+        "Merge wait"
+    } else if status == "Waiting CI" {
+        "Waiting CI"
+    } else if status.starts_with("Waiting (mergeable") {
+        "Waiting?"
+    } else {
+        status
+    }
+}
+
+fn review_short(r: ReviewDecision) -> (&'static str, Style) {
+    match r {
+        ReviewDecision::Approved => ("Approved", Style::default().fg(Color::Green)),
+        ReviewDecision::ChangesRequested => (
+            "Changes",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ),
+        ReviewDecision::ReviewRequired => ("Review req", Style::default().fg(Color::Yellow)),
+        ReviewDecision::None => ("-", Style::default().fg(Color::DarkGray)),
+    }
+}
+
+/// One PR row as styled segments. Columns drop out as width shrinks
+/// (refs first, then review, then rounds); the title flexes to fill
+/// whatever remains so status/checks/worker are never pushed off.
+fn pr_row(app: &App, pr: &PullRequestSnapshot, width: usize) -> Line<'static> {
     let tracker = app.trackers.get(&pr.number);
-    let status = pr_status_label(app, pr);
+    let status_full = pr_status_label(app, pr);
+    let status = if width < 84 {
+        short_status(&status_full).to_string()
+    } else {
+        status_full
+    };
     let failed = pr.failed_current_checks().len();
     let total = pr.current_checks().count();
-    let checks = if failed > 0 {
-        format!("✗{failed}/{total}")
+    let (checks, checks_style) = if failed > 0 {
+        (
+            format!("✗{failed}/{total}"),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )
     } else if pr.has_pending_current_checks() {
-        format!("…{total}")
+        (format!("…{total}"), Style::default().fg(Color::Yellow))
     } else {
-        format!("✓{total}")
+        (format!("✓{total}"), Style::default().fg(Color::Green))
     };
-    let rounds = tracker
-        .map(|t| format!("{}/{}", t.auto_rounds_used, app.settings.auto_round_limit))
-        .unwrap_or_else(|| format!("0/{}", app.settings.auto_round_limit));
-    let worker = if app
+    let (worker, worker_style) = if app
         .workers
         .iter()
         .any(|w| w.pr_number == pr.number && w.status.is_running())
     {
-        "Running"
+        (
+            "Running".to_string(),
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )
     } else if app.queue.iter().any(|q| q.pr_number == pr.number) {
-        "Queued"
+        ("Queued".to_string(), Style::default().fg(Color::Yellow))
     } else {
-        "-"
+        ("-".to_string(), Style::default().fg(Color::DarkGray))
     };
-    let _ = ev;
-    let draft = if pr.is_draft { " [draft]" } else { "" };
-    let title_budget = width.saturating_sub(64).max(8);
-    format!(
-        "#{:<5} {}{} | {} ← {} | {} | checks {} | review {} | rounds {} | {}",
-        pr.number,
-        truncate(&pr.title, title_budget),
-        draft,
-        truncate(&pr.head_ref, 18),
-        truncate(&pr.base_ref, 12),
-        status,
-        checks,
-        pr.review_decision.label(),
-        rounds,
-        worker,
-    )
+
+    let show_refs = width >= 84;
+    // A "review -" segment earns its width only when there is no
+    // review state to show at wide sizes; below that, absence = none.
+    let show_review = width >= 70 && (width >= 100 || pr.review_decision != ReviewDecision::None);
+    let show_rounds = width >= 56;
+    let num = format!("#{:<5}", pr.number);
+    let draft = if pr.is_draft {
+        "[draft]".to_string()
+    } else {
+        String::new()
+    };
+
+    // Fixed segments (everything except the title), in row order.
+    let mut others: Vec<(String, Style)> = Vec::new();
+    if show_refs {
+        let head_max = if width >= 130 { 18 } else { 10 };
+        let base_max = if width >= 130 { 12 } else { 8 };
+        others.push((
+            format!(
+                "{} ← {}",
+                truncate(&pr.head_ref, head_max),
+                truncate(&pr.base_ref, base_max)
+            ),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    others.push((status.clone(), status_style(&status)));
+    others.push((format!("checks {checks}"), checks_style));
+    if show_review {
+        let (text, style) = review_short(pr.review_decision);
+        others.push((format!("review {text}"), style));
+    }
+    if show_rounds {
+        let rounds = tracker
+            .map(|t| format!("{}/{}", t.auto_rounds_used, app.settings.auto_round_limit))
+            .unwrap_or_else(|| format!("0/{}", app.settings.auto_round_limit));
+        others.push((
+            format!("rounds {rounds}"),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    others.push((worker, worker_style));
+
+    // Segments: num, title, draft?, others… joined by " · ".
+    let n_segments = 2 + usize::from(!draft.is_empty()) + others.len();
+    let fixed: usize = text_width(&num)
+        + text_width(&draft)
+        + others.iter().map(|(t, _)| text_width(t)).sum::<usize>()
+        + 3 * n_segments.saturating_sub(1);
+    let title_budget = width.saturating_sub(fixed).max(4);
+    let title = truncate(&pr.title, title_budget);
+
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let push = |spans: &mut Vec<Span<'static>>, text: String, style: Style| {
+        if !spans.is_empty() {
+            spans.push(Span::styled(
+                " · ".to_string(),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        spans.push(Span::styled(text, style));
+    };
+    push(
+        &mut spans,
+        num,
+        Style::default().add_modifier(Modifier::BOLD),
+    );
+    push(&mut spans, title, Style::default().fg(Color::White));
+    if !draft.is_empty() {
+        push(&mut spans, draft, Style::default().fg(Color::Yellow));
+    }
+    for (text, style) in others {
+        push(&mut spans, text, style);
+    }
+    Line::from(spans)
 }
 
 pub fn pr_status_label(app: &App, pr: &PullRequestSnapshot) -> String {
@@ -580,51 +940,66 @@ pub fn pr_status_label(app: &App, pr: &PullRequestSnapshot) -> String {
     "Waiting".into()
 }
 
-fn detail_text(app: &App, pr: &PullRequestSnapshot) -> String {
-    let ev = app.evaluation_of(pr.number);
-    let tracker = app.trackers.get(&pr.number);
-    let mut s = String::new();
-    s.push_str(&format!("#{} {} {}\n", pr.number, pr.title, pr.url));
-    s.push_str(&format!(
-        "Head {} @ {} ({}/{}) ← Base {} · {} · draft={} · mergeable={} ({}) · review={}\n",
-        pr.head_ref,
-        &pr.head_sha[..pr.head_sha.len().min(10)],
-        pr.head_owner.as_deref().unwrap_or("-"),
-        pr.head_repo.as_deref().unwrap_or("-"),
-        pr.base_ref,
-        pr.state_label(),
-        pr.is_draft,
-        pr.mergeable.label(),
-        pr.merge_state_status,
-        pr.review_decision.label(),
-    ));
-    s.push_str(&format!(
-        "Status: {} · pushable={} · details_ok={} · fetched {}\n",
-        pr_status_label(app, pr),
-        pr.head_can_push,
-        pr.details_ok,
-        pr.fetched_at.format("%H:%M:%S")
-    ));
-    match ev {
-        Some(e) => {
-            if e.is_actionable() {
-                s.push_str(&format!(
-                    "Actionable: {}\n",
-                    e.reasons
-                        .iter()
-                        .map(|r| r.key())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
-            } else if e.carry_over {
-                s.push_str(
-                    "Actionable: none (old Request-Changes carry-over → Waiting ReReview)\n",
-                );
-            } else {
-                s.push_str("Actionable: none\n");
-            }
-        }
-        None => s.push_str("Actionable: not evaluated yet\n"),
+fn detail_lines(app: &App, pr: &PullRequestSnapshot, width: usize) -> Vec<Line<'static>> {
+    let dim = Style::default().fg(Color::DarkGray);
+    let bold = Style::default().add_modifier(Modifier::BOLD);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let push = |lines: &mut Vec<Line<'static>>, text: String, style: Style| {
+        lines.push(Line::from(Span::styled(truncate(&text, width), style)));
+    };
+    push(
+        &mut lines,
+        format!("#{} {} {}", pr.number, pr.title, pr.url),
+        bold,
+    );
+    push(
+        &mut lines,
+        format!(
+            "Head {} @ {} ({}/{}) ← Base {} · {} · draft={} · mergeable={} ({}) · review={}",
+            pr.head_ref,
+            &pr.head_sha[..pr.head_sha.len().min(10)],
+            pr.head_owner.as_deref().unwrap_or("-"),
+            pr.head_repo.as_deref().unwrap_or("-"),
+            pr.base_ref,
+            pr.state_label(),
+            pr.is_draft,
+            pr.mergeable.label(),
+            pr.merge_state_status,
+            pr.review_decision.label(),
+        ),
+        dim,
+    );
+    push(
+        &mut lines,
+        format!(
+            "Status: {} · pushable={} · details_ok={} · fetched {}",
+            pr_status_label(app, pr),
+            pr.head_can_push,
+            pr.details_ok,
+            pr.fetched_at.format("%H:%M:%S")
+        ),
+        Style::default(),
+    );
+    match app.evaluation_of(pr.number) {
+        Some(e) if e.is_actionable() => push(
+            &mut lines,
+            format!(
+                "Actionable: {}",
+                e.reasons
+                    .iter()
+                    .map(|r| r.key())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ),
+        Some(e) if e.carry_over => push(
+            &mut lines,
+            "Actionable: none (old Request-Changes carry-over → Waiting ReReview)".into(),
+            Style::default().fg(Color::Yellow),
+        ),
+        Some(_) => push(&mut lines, "Actionable: none".into(), Style::default()),
+        None => push(&mut lines, "Actionable: not evaluated yet".into(), dim),
     }
     if !pr.checks.is_empty() {
         let mut line = "Checks: ".to_string();
@@ -638,58 +1013,119 @@ fn detail_text(app: &App, pr: &PullRequestSnapshot) -> String {
             };
             line.push_str(&format!("{mark}{} ", truncate(&c.name, 28)));
         }
-        s.push_str(&line);
-        s.push('\n');
-        for c in pr.failed_current_checks() {
-            s.push_str(&format!("  failed: {}\n", c.name));
+        push(&mut lines, line, Style::default());
+        let failed = pr.failed_current_checks();
+        for c in failed.iter().take(6) {
+            push(
+                &mut lines,
+                format!("  failed: {}", c.name),
+                Style::default().fg(Color::Red),
+            );
+        }
+        if failed.len() > 6 {
+            push(
+                &mut lines,
+                format!("  … +{} more failed", failed.len() - 6),
+                Style::default().fg(Color::Red),
+            );
         }
     }
     let eff = pr.effective_threads();
     if !eff.is_empty() {
-        s.push_str(&format!(
-            "Open review threads ({}): {}\n",
-            eff.len(),
-            eff.iter()
-                .take(4)
-                .map(|t| format!("{} by {}", t.path.as_deref().unwrap_or("?"), t.author))
-                .collect::<Vec<_>>()
-                .join("; ")
-        ));
+        push(
+            &mut lines,
+            format!("Open review threads ({}):", eff.len()),
+            Style::default(),
+        );
+        for t in eff.iter().take(4) {
+            push(
+                &mut lines,
+                format!("  {} by {}", t.path.as_deref().unwrap_or("?"), t.author),
+                dim,
+            );
+        }
+        if eff.len() > 4 {
+            push(&mut lines, format!("  … +{} more", eff.len() - 4), dim);
+        }
     }
-    if let Some(t) = tracker {
-        s.push_str(&format!(
-            "Episode {} · auto rounds {}/{} · manual extra {} · phase {}\n",
-            t.episode,
-            t.auto_rounds_used,
-            app.settings.auto_round_limit,
-            t.manual_extra_rounds,
-            t.phase.label()
-        ));
+    if let Some(t) = app.trackers.get(&pr.number) {
+        push(
+            &mut lines,
+            format!(
+                "Episode {} · auto rounds {}/{} · manual extra {} · phase {}",
+                t.episode,
+                t.auto_rounds_used,
+                app.settings.auto_round_limit,
+                t.manual_extra_rounds,
+                t.phase.label()
+            ),
+            Style::default(),
+        );
         if let Some(r) = &t.last_stop_reason {
-            s.push_str(&format!("Stop/wait reason: {r}\n"));
+            push(
+                &mut lines,
+                format!("Stop/wait reason: {r}"),
+                Style::default().fg(Color::Yellow),
+            );
         }
         if !t.last_dispatch_reasons.is_empty() {
-            s.push_str(&format!(
-                "Last dispatch: sha {} reasons [{}]\n",
-                t.last_dispatch_sha.as_deref().unwrap_or("-"),
-                t.last_dispatch_reasons.join(", ")
-            ));
+            push(
+                &mut lines,
+                format!(
+                    "Last dispatch: sha {} reasons [{}]",
+                    t.last_dispatch_sha.as_deref().unwrap_or("-"),
+                    t.last_dispatch_reasons.join(", ")
+                ),
+                dim,
+            );
         }
         if t.is_settling() {
             let elapsed = t
                 .settling_started_at
                 .map(|st| app.now().signed_duration_since(st).num_minutes())
                 .unwrap_or(0);
-            s.push_str(&format!(
-                "Settling since {}m (timeout {}m)\n",
-                elapsed, app.settings.settlement_timeout_minutes
-            ));
+            push(
+                &mut lines,
+                format!(
+                    "Settling since {}m (timeout {}m)",
+                    elapsed, app.settings.settlement_timeout_minutes
+                ),
+                Style::default().fg(Color::Yellow),
+            );
         }
         if !app.settings.auto_resolve_enabled {
-            s.push_str("Auto-resolve: OFF (press A/a to enable · r to resolve manually)\n");
+            push(
+                &mut lines,
+                "Auto-resolve: OFF (press A/a to enable · r to resolve manually)".into(),
+                Style::default().fg(Color::Yellow),
+            );
         }
     }
-    s
+    lines
+}
+
+fn fmt_duration(secs: i64) -> String {
+    let secs = secs.max(0);
+    if secs >= 60 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Cap display-only list lines to a pane's interior height, ending
+/// with a `… +N more` line when truncated.
+fn capped_items(lines: Vec<String>, pane_height: u16) -> Vec<ListItem<'static>> {
+    let interior = (pane_height as usize).saturating_sub(2).max(1);
+    if lines.len() <= interior {
+        return lines.into_iter().map(ListItem::new).collect();
+    }
+    let shown = interior.saturating_sub(1);
+    let hidden = lines.len() - shown;
+    let mut out: Vec<ListItem<'static>> =
+        lines.into_iter().take(shown).map(ListItem::new).collect();
+    out.push(ListItem::new(format!("… +{hidden} more")));
+    out
 }
 
 fn draw_in_progress(frame: &mut Frame, app: &App, area: Rect) {
@@ -698,14 +1134,25 @@ fn draw_in_progress(frame: &mut Frame, app: &App, area: Rect) {
         .iter()
         .filter(|w| w.status.is_running())
         .collect();
-    let list_h = if app.show_full_log { 6 } else { 8 };
+    // Height-proportional panes: the output tail always gets a real
+    // share, and much more in full-log mode.
+    let h = area.height as usize;
+    let len = |pct: usize, min: usize, max: usize| -> u16 {
+        (h * pct / 100).clamp(min, max).min(h) as u16
+    };
+    let (running_h, queue_h, worktree_h) = if app.show_full_log {
+        (len(18, 3, 6), len(14, 3, 6), len(14, 3, 6))
+    } else {
+        (len(30, 4, 8), len(16, 3, 6), len(16, 3, 6))
+    };
+    let output_h = (area.height.saturating_sub(running_h + queue_h + worktree_h)).max(3);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(list_h),
-            Constraint::Min(3),
-            Constraint::Length(list_h),
-            Constraint::Length(3),
+            Constraint::Length(running_h),
+            Constraint::Length(queue_h),
+            Constraint::Length(worktree_h),
+            Constraint::Length(output_h),
         ])
         .split(area);
 
@@ -713,21 +1160,62 @@ fn draw_in_progress(frame: &mut Frame, app: &App, area: Rect) {
     if running.is_empty() {
         items.push(ListItem::new("No running workers."));
     }
+    let row_w = (chunks[0].width as usize).saturating_sub(4);
     for (i, w) in running.iter().enumerate() {
-        let dur = w.duration(app.now());
-        let line = format!(
-            "{}. PR #{} · {} · {} · round {} · [{}] · {} · {}s · log {}",
-            i + 1,
-            w.pr_number,
-            w.id,
-            w.source.label(),
-            w.round_label,
-            w.reasons.join(","),
-            w.status.label(),
-            dur.num_seconds(),
-            w.log_path.display(),
-        );
-        items.push(ListItem::new(truncate(&line, chunks[0].width as usize)));
+        let dur = fmt_duration(w.duration(app.now()).num_seconds());
+        let status_style = match w.status {
+            crate::worker::manager::WorkerStatus::Running => Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+            crate::worker::manager::WorkerStatus::Cancelling => Style::default().fg(Color::Yellow),
+            crate::worker::manager::WorkerStatus::PreparingWorktree
+            | crate::worker::manager::WorkerStatus::Starting
+            | crate::worker::manager::WorkerStatus::Finalizing => Style::default().fg(Color::Cyan),
+            _ => Style::default().fg(Color::DarkGray),
+        };
+        let reasons = if w.reasons.is_empty() {
+            "-".to_string()
+        } else {
+            w.reasons.join(",")
+        };
+        let log_name = w
+            .log_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| w.log_path.display().to_string());
+        let segs: Vec<(String, Style)> = vec![
+            (
+                format!("{}. PR #{}", i + 1, w.pr_number),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            (w.id.clone(), Style::default().fg(Color::DarkGray)),
+            (w.source.label().to_string(), Style::default()),
+            (format!("round {}", w.round_label), Style::default()),
+            (format!("[{reasons}]"), Style::default().fg(Color::DarkGray)),
+            (w.status.label().to_string(), status_style),
+            (dur, Style::default()),
+            (
+                format!("log {log_name}"),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ];
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        for (text, style) in segs {
+            if text_width(&text)
+                > row_w.saturating_sub(spans.iter().map(|s| text_width(&s.content)).sum::<usize>())
+                && !spans.is_empty()
+            {
+                break;
+            }
+            if !spans.is_empty() {
+                spans.push(Span::styled(
+                    " · ".to_string(),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+            spans.push(Span::styled(text, style));
+        }
+        items.push(ListItem::new(Line::from(spans)));
     }
     let mut state = ListState::default();
     if !running.is_empty() {
@@ -740,52 +1228,97 @@ fn draw_in_progress(frame: &mut Frame, app: &App, area: Rect) {
                 running.len(),
                 app.settings.worker_concurrency
             )))
-            .highlight_style(Style::default().bg(Color::DarkGray)),
+            .highlight_symbol("> ")
+            .highlight_spacing(HighlightSpacing::Always)
+            .highlight_style(
+                Style::default()
+                    .fg(Color::White)
+                    .bg(Color::DarkGray)
+                    .add_modifier(Modifier::BOLD),
+            ),
         chunks[0],
         &mut state,
     );
+    draw_scrollbar(
+        frame,
+        chunks[0],
+        running.len(),
+        state.offset(),
+        chunks[0].height.saturating_sub(2) as usize,
+    );
 
-    let mut qitems: Vec<ListItem> = Vec::new();
+    let mut qlines: Vec<String> = Vec::new();
     if app.queue.is_empty() {
-        qitems.push(ListItem::new("Queue empty. Entries are revalidated against fresh GitHub state right before starting."));
+        qlines.push(
+            "Queue empty. Entries are revalidated against fresh GitHub state right before starting."
+                .to_string(),
+        );
     }
+    let qwidth = (chunks[1].width as usize).saturating_sub(2);
     for (i, q) in app.queue.iter().enumerate() {
-        qitems.push(ListItem::new(format!("{}. PR #{} · {} · enqueued {} · categories: {} · waiting for a free slot / revalidation", i + 1, q.pr_number, q.source.label(), q.enqueued_at.format("%H:%M:%S"), q.categories)));
+        qlines.push(truncate(
+            &format!(
+                "{}. PR #{} · {} · enqueued {} · categories: {} · waiting for a free slot / revalidation",
+                i + 1,
+                q.pr_number,
+                q.source.label(),
+                q.enqueued_at.format("%H:%M:%S"),
+                q.categories
+            ),
+            qwidth,
+        ));
     }
     frame.render_widget(
-        List::new(qitems).block(styled_block(" Queued Workers (revalidated at start) ")),
+        List::new(capped_items(qlines, chunks[1].height))
+            .block(styled_block(" Queued Workers (revalidated at start) ")),
         chunks[1],
     );
 
     draw_worktrees(frame, app, chunks[2]);
 
-    let tail_text = app
+    // Always the latest lines that fit the pane (full-log mode makes
+    // the pane taller, so more lines show). Follows the newest output.
+    let visible = chunks[3].height.saturating_sub(2) as usize;
+    let (tail_text, tail_title) = app
         .selected_worker()
         .map(|w| {
             let tail = w.tail.lock().map(|t| t.clone()).unwrap_or_default();
-            let shown: Vec<String> = if app.show_full_log {
-                tail
+            let total = tail.len();
+            let shown: Vec<String> = if visible == 0 {
+                Vec::new()
             } else {
-                tail.into_iter()
-                    .rev()
-                    .take(8)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
+                tail.iter()
+                    .skip(total.saturating_sub(visible))
+                    .map(|l| truncate(l, (chunks[3].width as usize).saturating_sub(2)))
                     .collect()
             };
-            if shown.is_empty() {
+            let text = if shown.is_empty() {
                 format!("(no output yet — full log at {})", w.log_path.display())
             } else {
                 shown.join("\n")
-            }
+            };
+            let mode = if app.show_full_log {
+                "Enter: compact"
+            } else {
+                "Enter: full log"
+            };
+            (
+                text,
+                format!(" Worker output (latest {} · {mode} · x: cancel) ", {
+                    let n = total.min(visible.max(1));
+                    format!("{n}/{total}")
+                }),
+            )
         })
-        .unwrap_or_else(|| "Select a running worker to see its output tail.".to_string());
+        .unwrap_or_else(|| {
+            (
+                "Select a running worker to see its output tail.".to_string(),
+                " Worker output (Enter: full log · x: cancel) ".to_string(),
+            )
+        });
     frame.render_widget(
         Paragraph::new(tail_text)
-            .block(styled_block(
-                " Worker output (Enter: full tail · x: cancel) ",
-            ))
+            .block(styled_block(&tail_title))
             .wrap(Wrap { trim: false }),
         chunks[3],
     );
@@ -808,14 +1341,14 @@ fn draw_worktrees(frame: &mut Frame, app: &App, area: Rect) {
         count(&|k| matches!(k, WorktreeKind::RegisteredMissing)),
     );
     let width = area.width.saturating_sub(2) as usize;
-    let mut items: Vec<ListItem> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
     if app.repo.is_none() {
-        items.push(ListItem::new("(no repository loaded)"));
+        lines.push("(no repository loaded)".to_string());
     } else if rows.is_empty() {
         if app.worktrees_scanned {
-            items.push(ListItem::new("No Prloom worktrees on disk."));
+            lines.push("No Prloom worktrees on disk.".to_string());
         } else {
-            items.push(ListItem::new("Scanning worktrees…"));
+            lines.push("Scanning worktrees…".to_string());
         }
     }
     for r in &rows {
@@ -835,9 +1368,12 @@ fn draw_worktrees(frame: &mut Frame, app: &App, area: Rect) {
                 "registered — missing on disk (C prunes)".to_string()
             }
         };
-        items.push(ListItem::new(truncate(&format!("{name} · {label}"), width)));
+        lines.push(truncate(&format!("{name} · {label}"), width));
     }
-    frame.render_widget(List::new(items).block(styled_block(&title)), area);
+    frame.render_widget(
+        List::new(capped_items(lines, area.height)).block(styled_block(&title)),
+        area,
+    );
 }
 
 fn draw_logs(frame: &mut Frame, app: &App, area: Rect) {
@@ -852,70 +1388,131 @@ fn draw_logs(frame: &mut Frame, app: &App, area: Rect) {
         .filter(|e| app.log_filter_pr.map(|n| e.pr == Some(n)).unwrap_or(true))
         .collect();
     let height = area.height.saturating_sub(2) as usize;
-    let start = app.log_scroll.min(current.len());
+    let total = current.len();
+    let start = if total == 0 {
+        0
+    } else {
+        app.log_scroll.min(total - 1)
+    };
+    let width = (area.width as usize).saturating_sub(2);
+    let dim = Style::default().fg(Color::DarkGray);
     let items: Vec<ListItem> = current
         .iter()
         .skip(start)
         .take(height.max(1))
         .map(|e| {
-            let style = match e.level {
-                LogLevel::Error => Style::default().fg(Color::Red),
+            let lvl_style = match e.level {
+                LogLevel::Error => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
                 LogLevel::Warn => Style::default().fg(Color::Yellow),
                 LogLevel::Info => Style::default().fg(Color::Gray),
             };
-            ListItem::new(Line::from(Span::styled(
-                truncate(&e.render(), area.width as usize),
-                style,
-            )))
+            let lvl = match e.level {
+                LogLevel::Error => "ERROR",
+                LogLevel::Warn => "WARN ",
+                LogLevel::Info => "INFO ",
+            };
+            // Fixed-width prefix (`[HH:MM:SS] LEVEL #n `) as separate
+            // spans; the message is truncated to the remaining width.
+            let mut spans = vec![
+                Span::styled(format!("[{}] ", e.ts.format("%H:%M:%S")), dim),
+                Span::styled(lvl.to_string(), lvl_style),
+            ];
+            if let Some(n) = e.pr {
+                spans.push(Span::styled(
+                    format!("#{n} "),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            let used: usize = spans.iter().map(|s| text_width(&s.content)).sum();
+            spans.push(Span::raw(truncate(&e.message, width.saturating_sub(used))));
+            ListItem::new(Line::from(spans))
         })
         .collect();
+    let problems = current
+        .iter()
+        .filter(|e| !matches!(e.level, LogLevel::Info))
+        .count();
+    let pos = if total == 0 {
+        "0/0".to_string()
+    } else {
+        format!("{}/{total}", start + 1)
+    };
+    let follow = if start == 0 {
+        " · ↓ newest"
+    } else {
+        " · ↑↓ PgUp/Dn · Home = newest"
+    };
+    let prob = if problems > 0 {
+        format!(" · ⚠{problems}")
+    } else {
+        String::new()
+    };
     frame.render_stateful_widget(
         List::new(items).block(styled_block(&format!(
-            " Logs (newest first, filter: {filter}) — p: selected PR · a: all "
+            " Logs ({pos}{follow}{prob}, filter: {filter}) — p: selected PR · a: all "
         ))),
         area,
         &mut ListState::default(),
     );
+    draw_scrollbar(frame, area, total, start, height);
 }
 
 fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
     let s = &app.settings;
-    let rows = [
-        format!(
-            "Auto-resolve workers: {}   (←→/Enter/A toggle, default OFF — OFF = manual r only)",
-            if s.auto_resolve_enabled { "ON" } else { "OFF" }
+    let dim = Style::default().fg(Color::DarkGray);
+    let value = Style::default()
+        .fg(Color::White)
+        .add_modifier(Modifier::BOLD);
+    let row = |label: &str, val: String, val_style: Style, hint: &str| -> Line<'static> {
+        Line::from(vec![
+            Span::raw(format!("{label}: ")),
+            Span::styled(val, val_style),
+            Span::styled(format!("   ({hint})"), dim),
+        ])
+    };
+    let rows: Vec<Line<'static>> = vec![
+        row(
+            "Auto-resolve workers",
+            if s.auto_resolve_enabled { "ON" } else { "OFF" }.to_string(),
+            if s.auto_resolve_enabled {
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            },
+            "←→/Enter/A toggle (default OFF)",
         ),
-        format!(
-            "Worker concurrency: {}   (←→ adjust, default 3)",
-            s.worker_concurrency
+        row(
+            "Worker concurrency",
+            s.worker_concurrency.to_string(),
+            value,
+            "←→ adjust, default 3",
         ),
-        format!(
-            "Automatic round limit: {}   (←→ adjust, default 3)",
-            s.auto_round_limit
+        row(
+            "Automatic round limit",
+            s.auto_round_limit.to_string(),
+            value,
+            "←→ adjust, default 3",
         ),
-        format!(
-            "PR poll interval: {}s   (←→ adjust, default 15s)",
-            s.poll_interval_seconds
+        row(
+            "PR poll interval",
+            format!("{}s", s.poll_interval_seconds),
+            value,
+            "←→ adjust, default 15s",
         ),
-        format!(
-            "Settlement timeout: {}m (warning only, default 30m)",
-            s.settlement_timeout_minutes
+        row(
+            "Settlement timeout",
+            format!("{}m", s.settlement_timeout_minutes),
+            value,
+            "warning only, default 30m",
         ),
     ];
-    let mut items: Vec<ListItem> = Vec::new();
-    for (i, r) in rows.iter().enumerate() {
-        let style = if i == app.settings_selected {
-            Style::default()
-                .bg(Color::DarkGray)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-        };
-        items.push(ListItem::new(Line::from(Span::styled(
-            format!("> {r}"),
-            style,
-        ))));
-    }
+    let items: Vec<ListItem> = rows.into_iter().map(ListItem::new).collect();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(7), Constraint::Min(4)])
@@ -925,60 +1522,87 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_stateful_widget(
         List::new(items)
             .block(styled_block(" Settings (saved immediately) "))
-            .highlight_style(Style::default()),
+            .highlight_symbol("> ")
+            .highlight_spacing(HighlightSpacing::Always)
+            .highlight_style(
+                Style::default()
+                    .fg(Color::White)
+                    .bg(Color::DarkGray)
+                    .add_modifier(Modifier::BOLD),
+            ),
         chunks[0],
         &mut state,
     );
 
     let repo = app.repo.as_ref();
-    let lines = vec![
-        format!(
-            "Repository: {}",
-            repo.map(|r| r.repo.full()).unwrap_or_else(|| "-".into())
+    let inner_w = (chunks[1].width as usize).saturating_sub(2);
+    let kv = |label: &str, val: String| -> Line<'static> {
+        Line::from(vec![
+            Span::styled(format!("{label}: "), dim),
+            Span::raw(truncate(
+                &val,
+                inner_w.saturating_sub(text_width(label) + 2),
+            )),
+        ])
+    };
+    let tool = |spans: &mut Vec<Span<'static>>,
+                name: &str,
+                present: &Option<String>,
+                err: &Option<String>| {
+        if present.is_some() {
+            spans.push(Span::styled(
+                format!("{name} ✓"),
+                Style::default().fg(Color::Green),
+            ));
+        } else {
+            spans.push(Span::styled(
+                format!("{name} ✗ missing"),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ));
+            if let Some(e) = err {
+                if let Some(first) = e.lines().next() {
+                    spans.push(Span::styled(format!(" ({})", truncate(first, 48)), dim));
+                }
+            }
+        }
+    };
+    let mut tool_spans: Vec<Span<'static>> = vec![Span::styled("Tools: ", dim)];
+    tool(&mut tool_spans, "git", &app.deps.git, &app.deps.git_err);
+    tool_spans.push(Span::styled(" · ", dim));
+    tool(&mut tool_spans, "gh", &app.deps.gh, &app.deps.gh_err);
+    tool_spans.push(Span::styled(" · ", dim));
+    tool(
+        &mut tool_spans,
+        "opencode",
+        &app.deps.opencode,
+        &app.deps.opencode_err,
+    );
+    let lines: Vec<Line<'static>> = vec![
+        kv(
+            "Repository",
+            repo.map(|r| r.repo.full()).unwrap_or_else(|| "-".into()),
         ),
-        format!(
-            "Remote source: {}",
+        kv(
+            "Remote source",
             repo.map(|r| format!("{} ({})", r.remote_name, r.remote_url))
-                .unwrap_or_else(|| "-".into())
+                .unwrap_or_else(|| "-".into()),
         ),
-        format!(
-            "Local checkout: {}",
+        kv(
+            "Local checkout",
             repo.map(|r| r.root.display().to_string())
-                .unwrap_or_else(|| "-".into())
+                .unwrap_or_else(|| "-".into()),
         ),
-        format!("State file: {}", app.storage.state_path().display()),
-        format!("Logs dir: {}", app.storage.logs_dir().display()),
-        format!("Worktree root: {}", app.storage.worktrees_dir().display()),
-        format!(
-            "git: {}",
-            app.deps.git.clone().unwrap_or_else(|| app
-                .deps
-                .git_err
-                .clone()
-                .unwrap_or_else(|| "missing".into()))
+        kv("State file", app.storage.state_path().display().to_string()),
+        kv("Logs dir", app.storage.logs_dir().display().to_string()),
+        kv(
+            "Worktree root",
+            app.storage.worktrees_dir().display().to_string(),
         ),
-        format!(
-            "gh: {}",
-            app.deps.gh.clone().unwrap_or_else(|| app
-                .deps
-                .gh_err
-                .clone()
-                .unwrap_or_else(|| "missing".into()))
-        ),
-        format!(
-            "opencode: {}",
-            app.deps.opencode.clone().unwrap_or_else(|| app
-                .deps
-                .opencode_err
-                .clone()
-                .unwrap_or_else(|| "missing".into()))
-        ),
-        format!("Logged in as: {}", app.me.as_deref().unwrap_or("-")),
+        Line::from(tool_spans),
+        kv("Logged in as", app.me.as_deref().unwrap_or("-").to_string()),
     ];
     frame.render_widget(
-        Paragraph::new(lines.join("\n"))
-            .block(styled_block(" Read-only "))
-            .wrap(Wrap { trim: false }),
+        Paragraph::new(lines).block(styled_block(" Read-only ")),
         chunks[1],
     );
 }
@@ -1023,20 +1647,19 @@ fn draw_cleanup_confirm(frame: &mut Frame, app: &App, size: Rect) {
     );
 }
 
-fn draw_help(frame: &mut Frame, size: Rect) {
-    let area = centered(size, 78, 80);
-    let text = "\
+pub const HELP_TEXT: &str = "\
 Prloom — @me PR tracker + OpenCode worker dispatcher
 
 Tabs: 1 Dashboard · 2 In Progress · 3 Logs · 4 Settings (←→ adjust in Settings)
 
-Dashboard: ↑↓/j/k select · Enter details · r manual Resolve (same gates as auto)
+Dashboard: ↑↓/j/k select · PgUp/Dn page · Home/End first/last · Enter details (PgUp/Dn scrolls expanded Details)
            A toggle auto-resolve (global, persisted, default OFF; lowercase a also works on Dashboard) · f/F5 refresh · o open PR
            / search (number/title/branches) · 1..8 filter chips toggle, All clears
-In Progress: ↑↓ select · x cancel (queued: no round counted; running: counted, same-signature auto suppressed)
+In Progress: ↑↓ select · PgUp/Dn page · x cancel (queued: no round counted; running: counted, same-signature auto suppressed)
+           Enter toggles compact/full worker output (always shows the latest lines).
            The Worktrees pane lists all Prloom worktrees: running / deleting / orphan / missing.
-Logs: ↑↓ scroll · p filter to selected PR · a show all (A still toggles auto-resolve)
-Global: r resolve selected PR · A toggle auto-resolve (both work on every tab) · ? help · C cleanup · q quit
+Logs: ↑↓ scroll · PgUp/Dn page · Home newest · End oldest · p filter to selected PR · a show all (A still toggles auto-resolve)
+Global: r resolve selected PR · A toggle auto-resolve (both work on every tab) · ?/Esc help (↑↓/PgUp/Dn scroll it) · C cleanup · q quit
 Status bar (under the tabs) confirms every action: AUTO ON↔OFF transitions, queued/refused
            resolves, and keys pressed while not ready. Info fades after ~10s; ⚠ warnings stick.
 Cleanup: C scans Prloom worktrees and asks y/n before removing orphans + stale registrations
@@ -1064,13 +1687,48 @@ never auto-redispatches after no-change/crash/cancel.
 Worker prompt is minimal (`Resolve PR #N: <categories>`); the agent investigates
 CI logs/reviews itself. Prloom never merges, approves, replies, or touches draft state,
 and never force-pushes or pushes to the base branch.";
+
+/// Total wrapped help lines at a given terminal width (the modal
+/// is 78% wide minus borders). Used to clamp `help_scroll` in the
+/// app tick so paging back from End responds immediately instead
+/// of chewing through a sentinel value.
+pub fn help_total_lines(term_width: u16) -> usize {
+    let modal_w = (term_width as usize * 78 / 100).max(4);
+    wrap_to_lines(HELP_TEXT, modal_w.saturating_sub(2)).len()
+}
+
+/// Total (logical) lines in the selected PR's Details pane, for
+/// clamping `detail_scroll` in the app tick. Line count does not
+/// depend on the truncation width.
+pub fn detail_line_count(app: &App) -> usize {
+    app.selected_pr()
+        .map(|pr| detail_lines(app, pr, 1).len())
+        .unwrap_or(0)
+}
+
+fn draw_help(frame: &mut Frame, app: &App, size: Rect) {
+    let area = centered(size, 78, 80);
+    let text = HELP_TEXT;
+    // Pre-wrap to the modal width so the scroll clamp is exact
+    // (Paragraph's own wrap+scroll counts visual rows, which would
+    // leave the last lines unreachable).
+    let inner_w = (area.width as usize).saturating_sub(2);
+    let wrapped = wrap_to_lines(text, inner_w);
+    let total = wrapped.len();
+    let inner_h = area.height.saturating_sub(2) as usize;
+    let max_offset = total.saturating_sub(inner_h.max(1));
+    let offset = app.help_scroll.min(max_offset);
     frame.render_widget(Clear, area);
     frame.render_widget(
-        Paragraph::new(text)
-            .block(styled_block(" Help (? to close) "))
-            .wrap(Wrap { trim: false }),
+        Paragraph::new(wrapped.join("\n"))
+            .block(styled_block(&format!(
+                " Help (?/Esc close · ↑↓ PgUp/Dn scroll · {}/{total}) ",
+                offset + 1
+            )))
+            .scroll((offset.min(u16::MAX as usize) as u16, 0)),
         area,
     );
+    draw_scrollbar(frame, area, total, offset, inner_h);
 }
 
 fn centered(size: Rect, pct_x: u16, pct_y: u16) -> Rect {
@@ -1141,5 +1799,220 @@ mod tests {
         let row = rendered_row(&app, 80, 4);
         assert!(row.contains("Ready"), "ready hint: {row:?}");
         assert!(row.contains("auto OFF"), "ready hint shows state: {row:?}");
+    }
+
+    fn rendered_frame(app: &App, width: u16, height: u16) -> String {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let mut rows = Vec::new();
+        for y in 0..height {
+            let mut row = String::new();
+            for x in 0..width {
+                row.push_str(buffer[(x, y)].symbol());
+            }
+            rows.push(row);
+        }
+        rows.join("\n")
+    }
+
+    fn actionable_pr() -> PullRequestSnapshot {
+        let mut pr = crate::domain::test_support::base_pr();
+        pr.number = 42;
+        pr.title = "Fix the very important deployment pipeline thing".into();
+        pr.head_sha = "aaa111bbb222".into();
+        pr.checks = vec![
+            crate::domain::test_support::check(
+                "build",
+                "aaa111bbb222",
+                CheckStatus::Completed,
+                Conclusion::Success,
+            ),
+            crate::domain::test_support::check(
+                "tests",
+                "aaa111bbb222",
+                CheckStatus::Completed,
+                Conclusion::Failure,
+            ),
+        ];
+        pr
+    }
+
+    #[test]
+    fn dashboard_row_columns_visible_at_80x24() {
+        let mut app = App::new(PathBuf::from("."));
+        app.prs = vec![actionable_pr()];
+        app.evaluations.insert(
+            42,
+            Evaluation {
+                reasons: vec![ActionableReason::Conflict],
+                carry_over: false,
+            },
+        );
+        let frame = rendered_frame(&app, 80, 24);
+        assert!(frame.contains("#42"), "number missing:\n{frame}");
+        assert!(
+            frame.contains("Attention"),
+            "status must not be pushed off at 80 cols:\n{frame}"
+        );
+        assert!(
+            frame.contains("checks ✗1/2"),
+            "checks column missing:\n{frame}"
+        );
+        assert!(
+            frame.contains("rounds 0/3"),
+            "rounds column missing:\n{frame}"
+        );
+        assert!(
+            frame.contains("AUTO OFF"),
+            "compact header must show AUTO state:\n{frame}"
+        );
+        // Tab badge for the actionable PR.
+        let tabs = rendered_row(&app, 80, 3);
+        assert!(tabs.contains("!1"), "dashboard badge missing: {tabs:?}");
+    }
+
+    #[test]
+    fn details_scroll_reveals_bottom_lines_at_24_rows() {
+        let mut app = App::new(PathBuf::from("."));
+        let mut pr = actionable_pr();
+        // 8 failed checks push the episode lines below the fold.
+        pr.checks = (0..8)
+            .map(|i| {
+                crate::domain::test_support::check(
+                    &format!("check-{i}"),
+                    "aaa111bbb222",
+                    CheckStatus::Completed,
+                    Conclusion::Failure,
+                )
+            })
+            .collect();
+        app.prs = vec![pr];
+        let mut tracker = crate::tracking::engine::TrackerState::new(42);
+        tracker.last_stop_reason = Some("budget exhausted".into());
+        app.trackers.insert(42, tracker);
+        app.detail_expanded = true;
+        let top = rendered_frame(&app, 80, 24);
+        assert!(
+            !top.contains("Episode 1"),
+            "episode lines should be clipped before scrolling:\n{top}"
+        );
+        app.detail_scroll = 10_000;
+        let scrolled = rendered_frame(&app, 80, 24);
+        assert!(
+            scrolled.contains("Episode 1"),
+            "scrolling must reveal episode lines:\n{scrolled}"
+        );
+        assert!(
+            scrolled.contains("Stop/wait reason"),
+            "scrolling must reveal the stop reason:\n{scrolled}"
+        );
+    }
+
+    #[test]
+    fn help_scroll_end_reaches_last_lines_at_24_rows() {
+        let mut app = App::new(PathBuf::from("."));
+        app.help = true;
+        let top = rendered_frame(&app, 80, 24);
+        assert!(
+            !top.contains("force-push"),
+            "help bottom must be out of view initially:\n{top}"
+        );
+        app.help_scroll = 10_000;
+        let end = rendered_frame(&app, 80, 24);
+        assert!(
+            end.contains("force-push"),
+            "scrolling to End must reveal the last help lines:\n{end}"
+        );
+    }
+
+    #[test]
+    fn in_progress_shows_latest_tail_lines_and_full_mode_shows_more() {
+        use crate::tracking::engine::DispatchSource;
+        use crate::worker::manager::{WorkerInfo, WorkerStatus};
+        use chrono::Utc;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+        let mut app = App::new(PathBuf::from("."));
+        app.tab = Tab::InProgress;
+        let tail: Vec<String> = (0..60).map(|i| format!("output-line-{i:02}")).collect();
+        app.workers.push(WorkerInfo {
+            id: "w1-pr42".into(),
+            pr_number: 42,
+            source: DispatchSource::Auto,
+            reasons: vec!["ci".into()],
+            dispatch_reasons: vec![],
+            dispatch_sha: "aaa111".into(),
+            started_at: Utc::now(),
+            status: WorkerStatus::Running,
+            worktree_path: PathBuf::from("/data/pr42"),
+            log_path: PathBuf::from("/data/worker-1.log"),
+            tail: Arc::new(Mutex::new(tail)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            round_label: "r1".into(),
+            pid: None,
+        });
+        let frame = rendered_frame(&app, 80, 24);
+        assert!(
+            frame.contains("output-line-59"),
+            "latest tail line must be visible:\n{frame}"
+        );
+        assert!(
+            !frame.contains("output-line-00"),
+            "oldest tail line must not be the visible one:\n{frame}"
+        );
+        assert!(
+            !frame.contains("output-line-53"),
+            "compact pane shows only the last few lines:\n{frame}"
+        );
+        app.show_full_log = true;
+        let full = rendered_frame(&app, 80, 24);
+        assert!(
+            full.contains("output-line-53"),
+            "full-log pane must show more tail lines:\n{full}"
+        );
+    }
+
+    #[test]
+    fn tab_badges_show_log_problems_and_missing_deps() {
+        let mut app = App::new(PathBuf::from("."));
+        app.logs.push_back(crate::logging::event::LogEntry::new(
+            LogLevel::Warn,
+            Some(42),
+            "careful",
+        ));
+        let tabs = rendered_row(&app, 80, 3);
+        assert!(tabs.contains("⚠1"), "logs badge missing: {tabs:?}");
+        assert!(tabs.contains('!'), "settings deps badge missing: {tabs:?}");
+    }
+
+    #[test]
+    fn tiny_terminals_do_not_panic_on_any_tab() {
+        let mut app = App::new(PathBuf::from("."));
+        app.prs = vec![actionable_pr()];
+        app.help = true;
+        for tab in [Tab::Dashboard, Tab::InProgress, Tab::Logs, Tab::Settings] {
+            app.tab = tab;
+            for (w, h) in [(40u16, 10u16), (24, 8), (120, 3)] {
+                let frame = rendered_frame(&app, w, h);
+                assert_eq!(frame.lines().count(), h as usize);
+            }
+        }
+    }
+
+    #[test]
+    fn fetching_labels_are_english() {
+        let mut app = App::new(PathBuf::from("."));
+        app.refresh_in_flight = true;
+        let frame = rendered_frame(&app, 120, 40);
+        assert!(
+            frame.contains("Fetching PRs"),
+            "fetching label missing:\n{frame}"
+        );
+        assert!(
+            !frame.contains("正在"),
+            "fetching labels must be English:\n{frame}"
+        );
     }
 }

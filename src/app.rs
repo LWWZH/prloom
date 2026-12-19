@@ -103,14 +103,16 @@ impl PrepProgress {
 
     pub fn label(&self) -> String {
         match self.stage {
-            PrepStage::CheckingDeps => "正在检查依赖（git / gh / opencode）…".to_string(),
-            PrepStage::DiscoveringRepo => "正在发现当前 Git 仓库…".to_string(),
-            PrepStage::LoadingState => "正在恢复上次状态…".to_string(),
+            PrepStage::CheckingDeps => "Checking dependencies (git / gh / opencode)…".to_string(),
+            PrepStage::DiscoveringRepo => "Discovering current Git repository…".to_string(),
+            PrepStage::LoadingState => "Restoring previous state…".to_string(),
             PrepStage::RecoveringWorktrees { done, total } => {
-                format!("正在恢复上次状态（注销孤儿 worktree {done}/{total}，目录删除在后台进行）…")
+                format!(
+                    "Restoring previous state (unregistering orphan worktrees {done}/{total}, directory deletion runs in background)…"
+                )
             }
-            PrepStage::Authenticating => "正在向 gh 认证…".to_string(),
-            PrepStage::Ready => "正在准备首次拉取…".to_string(),
+            PrepStage::Authenticating => "Authenticating with gh…".to_string(),
+            PrepStage::Ready => "Preparing first fetch…".to_string(),
         }
     }
 
@@ -148,6 +150,10 @@ pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 /// How long an info status-bar message stays before it expires.
 /// Warnings (⚠-prefixed) never expire; they stick until replaced.
 pub const STATUS_INFO_TTL: Duration = Duration::from_secs(10);
+
+/// Rows jumped by PgUp/PgDn in every list-like pane. A constant (not
+/// the viewport height) keeps key handling free of draw-loop state.
+pub const PAGE_STEP: usize = 10;
 
 /// Keys that trigger an action (resolve/auto/refresh) and therefore
 /// deserve feedback even in states where they cannot run.
@@ -277,12 +283,19 @@ pub struct App {
     pub search: String,
     pub search_active: bool,
     pub detail_expanded: bool,
+    /// Scroll offset (lines) into the expanded Details pane.
+    pub detail_scroll: usize,
     pub worker_selected: usize,
     pub show_full_log: bool,
     pub log_filter_pr: Option<u64>,
     pub log_scroll: usize,
     pub settings_selected: usize,
     pub help: bool,
+    /// Scroll offset (lines) into the help modal text.
+    pub help_scroll: usize,
+    /// Last terminal width seen by the run loop; lets the tick
+    /// clamp scroll offsets against width-dependent line counts.
+    pub viewport_width: u16,
     pub should_quit: bool,
     pub refresh_in_flight: bool,
     /// Preparation progress, shared with the spawned prep task (Arc so
@@ -357,12 +370,15 @@ impl App {
             search: String::new(),
             search_active: false,
             detail_expanded: false,
+            detail_scroll: 0,
             worker_selected: 0,
             show_full_log: false,
             log_filter_pr: None,
             log_scroll: 0,
             settings_selected: 0,
             help: false,
+            help_scroll: 0,
+            viewport_width: 80,
             should_quit: false,
             refresh_in_flight: false,
             prep_progress: Arc::new(std::sync::Mutex::new(PrepProgress::new(
@@ -568,6 +584,28 @@ impl App {
     pub fn selected_pr(&self) -> Option<&PullRequestSnapshot> {
         let f = self.filtered_prs();
         f.get(self.selected.min(f.len().saturating_sub(1))).copied()
+    }
+
+    /// Number of log entries visible under the current filter (the
+    /// Logs pane pages over these, newest first).
+    pub fn log_view_len(&self) -> usize {
+        self.logs
+            .iter()
+            .filter(|e| self.log_filter_pr.map(|n| e.pr == Some(n)).unwrap_or(true))
+            .count()
+    }
+
+    /// Normalize scroll offsets against current content sizes.
+    /// Called from the 200ms tick so End/key-spam sentinels are
+    /// clamped to the true last page within one tick, and PgUp
+    /// from the bottom responds immediately.
+    fn clamp_scrolls(&mut self) {
+        let help_total = ui::help_total_lines(self.viewport_width);
+        self.help_scroll = self.help_scroll.min(help_total);
+        let detail_total = ui::detail_line_count(self);
+        self.detail_scroll = self.detail_scroll.min(detail_total);
+        let log_total = self.log_view_len();
+        self.log_scroll = self.log_scroll.min(log_total);
     }
 
     pub fn selected_worker(&self) -> Option<&WorkerInfo> {
@@ -1824,10 +1862,12 @@ impl App {
                 KeyCode::Backspace => {
                     self.search.pop();
                     self.selected = 0;
+                    self.detail_scroll = 0;
                 }
                 KeyCode::Char(c) => {
                     self.search.push(c);
                     self.selected = 0;
+                    self.detail_scroll = 0;
                 }
                 _ => {}
             }
@@ -1877,6 +1917,9 @@ impl App {
         match key.code {
             KeyCode::Char('?') => {
                 self.help = !self.help;
+                if self.help {
+                    self.help_scroll = 0;
+                }
                 return;
             }
             KeyCode::Char('q') => self.request_quit(),
@@ -1889,8 +1932,23 @@ impl App {
             _ => {}
         }
         if self.help {
-            if is_action_key(key.code) {
-                self.set_status("help open — press ? to close, then retry");
+            match key.code {
+                KeyCode::Esc => self.help = false,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.help_scroll = self.help_scroll.saturating_sub(1)
+                }
+                KeyCode::Down | KeyCode::Char('j') => self.help_scroll += 1,
+                KeyCode::PageUp => self.help_scroll = self.help_scroll.saturating_sub(PAGE_STEP),
+                KeyCode::PageDown => self.help_scroll += PAGE_STEP,
+                KeyCode::Home => self.help_scroll = 0,
+                // Sentinel; clamp_scrolls (tick) pulls it to the
+                // true last page within 200ms.
+                KeyCode::End => self.help_scroll = 10_000,
+                _ => {
+                    if is_action_key(key.code) {
+                        self.set_status("help open — press ? to close, then retry");
+                    }
+                }
             }
             return;
         }
@@ -1919,6 +1977,12 @@ impl App {
                 KeyCode::Down | KeyCode::Char('j') => {
                     self.worker_selected += 1;
                 }
+                KeyCode::PageUp => {
+                    self.worker_selected = self.worker_selected.saturating_sub(PAGE_STEP);
+                }
+                KeyCode::PageDown => self.worker_selected += PAGE_STEP,
+                KeyCode::Home => self.worker_selected = 0,
+                KeyCode::End => self.worker_selected = usize::MAX,
                 KeyCode::Enter => self.show_full_log = !self.show_full_log,
                 KeyCode::Char('x') | KeyCode::Char('c') => self.cancel_selected_worker(),
                 _ => {
@@ -1932,6 +1996,10 @@ impl App {
                 KeyCode::Down | KeyCode::Char('j') => {
                     self.log_scroll = self.log_scroll.saturating_sub(1)
                 }
+                KeyCode::PageUp => self.log_scroll += PAGE_STEP,
+                KeyCode::PageDown => self.log_scroll = self.log_scroll.saturating_sub(PAGE_STEP),
+                KeyCode::Home => self.log_scroll = 0,
+                KeyCode::End => self.log_scroll = self.log_view_len(),
                 KeyCode::Char('p') => {
                     self.log_filter_pr = self.selected_pr().map(|p| p.number);
                     self.log_scroll = 0;
@@ -1977,13 +2045,53 @@ impl App {
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.selected = self.selected.saturating_sub(1);
+                self.detail_scroll = 0;
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 if len > 0 {
                     self.selected = (self.selected + 1).min(len - 1);
                 }
+                self.detail_scroll = 0;
             }
-            KeyCode::Enter => self.detail_expanded = !self.detail_expanded,
+            // With Details expanded, paging/home/end scroll the
+            // details text; otherwise they jump the PR selection.
+            KeyCode::PageUp => {
+                if self.detail_expanded {
+                    self.detail_scroll = self.detail_scroll.saturating_sub(PAGE_STEP);
+                } else {
+                    self.selected = self.selected.saturating_sub(PAGE_STEP);
+                    self.detail_scroll = 0;
+                }
+            }
+            KeyCode::PageDown => {
+                if self.detail_expanded {
+                    self.detail_scroll += PAGE_STEP;
+                } else if len > 0 {
+                    self.selected = (self.selected + PAGE_STEP).min(len - 1);
+                    self.detail_scroll = 0;
+                }
+            }
+            KeyCode::Home => {
+                if self.detail_expanded {
+                    self.detail_scroll = 0;
+                } else {
+                    self.selected = 0;
+                    self.detail_scroll = 0;
+                }
+            }
+            KeyCode::End => {
+                if self.detail_expanded {
+                    // Sentinel; clamp_scrolls (tick) normalizes it.
+                    self.detail_scroll = 10_000;
+                } else if len > 0 {
+                    self.selected = len - 1;
+                    self.detail_scroll = 0;
+                }
+            }
+            KeyCode::Enter => {
+                self.detail_expanded = !self.detail_expanded;
+                self.detail_scroll = 0;
+            }
             // `r` and uppercase `A` are handled globally in `handle_key`;
             // lowercase `a` is a Dashboard-only alias for the toggle
             // (on Logs, `a` means "show all logs").
@@ -1999,6 +2107,7 @@ impl App {
             KeyCode::Char(' ') => {
                 self.filters.clear();
                 self.selected = 0;
+                self.detail_scroll = 0;
             }
             KeyCode::Char(c) => {
                 let f = match c {
@@ -2017,6 +2126,7 @@ impl App {
                         self.filters.remove(&f);
                     }
                     self.selected = 0;
+                    self.detail_scroll = 0;
                 } else {
                     self.set_status(format!(
                         "key `{c}` has no action on Dashboard — press ? for help"
@@ -2060,6 +2170,9 @@ impl App {
         self.spawn_prep(&prep_tx);
 
         loop {
+            if let Ok(size) = terminal.size() {
+                self.viewport_width = size.width;
+            }
             terminal.draw(|f| ui::draw(f, self))?;
             tokio::select! {
                 biased;
@@ -2115,6 +2228,7 @@ impl App {
                     let running = self.workers.iter().filter(|w| w.status.is_running()).count();
                     if running == 0 { self.worker_selected = 0; }
                     self.worker_selected = self.worker_selected.min(running.saturating_sub(1));
+                    self.clamp_scrolls();
                     // Also try to fill free slots from the queue.
                     self.spawn_revalidations(&reval_tx);
                 }
@@ -2351,6 +2465,67 @@ mod tests {
             app.status_message.as_deref(),
             Some("AUTO: ON → OFF — manual only (r still works)")
         );
+    }
+
+    #[tokio::test]
+    async fn dashboard_page_keys_jump_selection_and_scroll_expanded_details() {
+        let (mut app, _dir) = test_app();
+        app.prs = (0..15u64)
+            .map(|i| {
+                let mut pr = crate::domain::test_support::base_pr();
+                pr.number = i + 1;
+                pr
+            })
+            .collect();
+        press_key(&mut app, KeyCode::PageDown).await;
+        assert_eq!(app.selected, PAGE_STEP, "PgDn jumps a page");
+        press_key(&mut app, KeyCode::End).await;
+        assert_eq!(app.selected, 14, "End jumps to the last PR");
+        press_key(&mut app, KeyCode::Home).await;
+        assert_eq!(app.selected, 0, "Home jumps to the first PR");
+        // Expanded Details: paging scrolls the details text instead.
+        app.detail_expanded = true;
+        press_key(&mut app, KeyCode::PageDown).await;
+        assert_eq!(app.detail_scroll, PAGE_STEP);
+        assert_eq!(
+            app.selected, 0,
+            "selection untouched while scrolling details"
+        );
+        press_key(&mut app, KeyCode::PageUp).await;
+        assert_eq!(app.detail_scroll, 0);
+    }
+
+    #[tokio::test]
+    async fn help_scroll_keys_and_esc_closes() {
+        let (mut app, _dir) = test_app();
+        app.help = true;
+        press_key(&mut app, KeyCode::PageDown).await;
+        assert_eq!(app.help_scroll, PAGE_STEP);
+        press_key(&mut app, KeyCode::End).await;
+        assert_eq!(app.help_scroll, 10_000);
+        press_key(&mut app, KeyCode::Home).await;
+        assert_eq!(app.help_scroll, 0);
+        press_key(&mut app, KeyCode::Esc).await;
+        assert!(!app.help, "Esc closes help");
+    }
+
+    #[test]
+    fn clamp_scrolls_normalizes_end_sentinels() {
+        let (mut app, _dir) = test_app();
+        app.prs = vec![crate::domain::test_support::base_pr()];
+        app.help_scroll = 10_000;
+        app.detail_scroll = 10_000;
+        app.log_scroll = 500;
+        let detail_total = ui::detail_line_count(&app);
+        app.clamp_scrolls();
+        assert_eq!(
+            app.help_scroll,
+            ui::help_total_lines(app.viewport_width),
+            "help sentinel clamps to the true last page"
+        );
+        assert!(app.help_scroll < 1_000, "clamped, not sentinel-sized");
+        assert_eq!(app.detail_scroll, detail_total);
+        assert_eq!(app.log_scroll, 0, "no logs -> scroll clamps to 0");
     }
 
     #[tokio::test]
