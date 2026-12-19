@@ -83,8 +83,13 @@ by the app; missing deps still start the TUI (banner + Logs) so the problem is i
   Startup recovery sets `suppress_signature` for interrupted workers (`try_discover`).
 - **Settlement timeout is warn-only:** it logs once per episode but never opens the gate —
   no dispatch (auto/manual) until new-head checks are terminal AND mergeable != UNKNOWN.
-- **Worker prompt is contractually minimal** (PR number + categories only, `worker/prompt.rs`):
-  never interpolate CI logs/review/GitHub text into prompt or push targets (untrusted input).
+- **Worker prompt is contractually minimal + one-pass** (first line PR number + categories
+  only, plus the static `ONE_PASS_SCOPE` suffix in `worker/prompt.rs`: fix in code, then
+  exit — no CI/review waiting, commenting, thread replies, or label/body edits; Prloom's
+  engine does the tracking and redispatches): never interpolate CI logs/review/GitHub text
+  into prompt or push targets (untrusted input). The suffix is advisory, so `executor.rs`
+  hard-kills any worker exceeding `WORKER_TIMEOUT` (60m) via the cancel path — outcome is
+  still judged by remote head SHA (`CancelledAfterPush` settles normally).
 - **Push safety:** always PR head repo+ref via transport-preserving `push_url`
   (`git/repository.rs`); never base branch, never force-push. Verdict is remote head SHA
   (`decide_outcome`), not the agent exit code.

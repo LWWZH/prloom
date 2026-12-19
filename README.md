@@ -33,8 +33,11 @@ start Prloom → render the Dashboard immediately
                       → revalidate with a targeted fresh fetch
                       → isolated git worktree at the PR head SHA
                       → opencode run --auto --format json
-                        with a minimal prompt:
-                        "Resolve PR #N: <categories>"
+                        with a minimal first line
+                        ("Resolve PR #N: <categories>") plus a static
+                        one-pass scope: fix in code, then exit.
+                        Prloom publishes and tracks settlement; a
+                        worker exceeding 60m is killed.
                       → commit leftovers + push to the PR head ref
                       → verify the remote head SHA → Settling
   → Settling blocks all new dispatches for that PR until checks on the new
@@ -85,10 +88,17 @@ budget) continues until the reviewer comments on the new head.
   ref (preserving SSH/HTTPS transport), never to the base branch, and never
   force-pushes. You must hold `WRITE`, `ADMIN`, or `MAINTAIN` permission on
   the PR head repository; otherwise the PR is shown but never dispatched.
-- **Minimal worker prompt.** The prompt contains only the PR number and the
-  actionable categories (`conflict`, `CI failures`, `reviews`). No CI logs,
-  review text, or other GitHub content is interpolated into the prompt — the
-  agent investigates the PR itself inside the worktree.
+- **Minimal worker prompt, one pass only.** The prompt's first line contains
+  only the PR number and the actionable categories (`conflict`, `CI failures`,
+  `reviews`); no CI logs, review text, or other GitHub content is interpolated
+  into it — the agent investigates the PR itself inside the worktree. A static
+  scope block then bounds the run: fix the listed categories in code, verify
+  locally, and exit immediately. The worker must not wait on, watch, or poll
+  CI/reviews/mergeability, and must not comment, reply, resolve threads, or
+  edit labels/PR body — Prloom's tracking engine does the waiting and
+  redispatches a fresh round if the new head settles actionable. As a backstop
+  for an agent that ignores this (or is stuck), a worker running over 60
+  minutes is killed; work it already pushed still settles normally.
 - **Non-goals.** Prloom never merges, approves, replies to reviews, or
   changes draft state.
 
@@ -225,7 +235,7 @@ src/
                 the single gate that may authorize dispatch
   github/       all GitHub access via the gh CLI (no own auth)
   git/          repo discovery, remote parsing, worktrees, push destination
-  worker/       queue, minimal prompt, OpenCode executor lifecycle
+  worker/       queue, one-pass minimal prompt, OpenCode executor lifecycle
   persistence/  atomic JSON state under the per-repo data root
   config/       settings
   command.rs    the single place short-lived commands spawn

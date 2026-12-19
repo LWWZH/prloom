@@ -1684,9 +1684,12 @@ manual extras beyond the budget are counted separately and never restore it.
 A round counts only once OpenCode actually starts. Same head SHA + same reasons
 never auto-redispatches after no-change/crash/cancel.
 
-Worker prompt is minimal (`Resolve PR #N: <categories>`); the agent investigates
-CI logs/reviews itself. Prloom never merges, approves, replies, or touches draft state,
-and never force-pushes or pushes to the base branch.";
+Worker prompt first line is minimal (`Resolve PR #N: <categories>`); a static scope block
+bounds the agent to one fix pass in its worktree — fix in code, then exit. It must not wait
+on CI/reviews/mergeability or touch PR comments, threads, labels, or body: Prloom tracks
+settlement itself and redispatches fresh rounds. A worker running over 60m is killed.
+Prloom never merges, approves, replies, or touches draft state, and never force-pushes or
+pushes to the base branch.";
 
 /// Total wrapped help lines at a given terminal width (the modal
 /// is 78% wide minus borders). Used to clamp `help_scroll` in the

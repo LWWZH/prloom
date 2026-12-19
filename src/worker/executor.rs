@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc::UnboundedSender;
@@ -63,6 +64,21 @@ pub struct WorkerJob {
 }
 
 type Tail = Arc<Mutex<Vec<String>>>;
+
+/// Hard bound on one worker run. The prompt already tells the agent
+/// to do one fix pass and exit (Prloom tracks CI/review settlement
+/// and redispatches), but that is advisory: without this bound an
+/// agent that waits on CI/reviews — or is simply stuck — would hold
+/// a concurrency slot forever, since the wait loop otherwise only
+/// ends on child exit or user cancel. On expiry the worker takes
+/// the existing cancel path (process-tree kill); the outcome is
+/// still judged by the remote head SHA, so work the agent already
+/// pushed settles normally.
+const WORKER_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
+fn worker_timed_out(elapsed: Duration) -> bool {
+    elapsed >= WORKER_TIMEOUT
+}
 
 /// Unregister the worktree synchronously; delete its (possibly huge)
 /// directory tree in the background so worker finalization — and
@@ -283,6 +299,7 @@ pub async fn run_worker(
         }
     };
     let pid = child.id().unwrap_or(0);
+    let spawned_at = Instant::now();
     send(WorkerEvent::RoundStarted {
         worker_id: wid.clone(),
         pr_number,
@@ -315,13 +332,25 @@ pub async fn run_worker(
     let mut cancelled = false;
     let exit_code: Option<i32>;
     loop {
-        if cancel.load(Ordering::SeqCst) && !cancelled {
+        let user_cancelled = cancel.load(Ordering::SeqCst);
+        if !cancelled && (user_cancelled || worker_timed_out(spawned_at.elapsed())) {
             cancelled = true;
             send(WorkerEvent::Status {
                 worker_id: wid.clone(),
                 status: WorkerStatus::Cancelling,
             });
-            log(true, format!("cancelling worker for PR #{pr_number}"));
+            if user_cancelled {
+                log(true, format!("cancelling worker for PR #{pr_number}"));
+            } else {
+                log(
+                    true,
+                    format!(
+                        "worker for PR #{pr_number} timed out after {}m; killing it \
+                         (Prloom tracks CI/review settlement itself)",
+                        WORKER_TIMEOUT.as_secs() / 60
+                    ),
+                );
+            }
             if pid != 0 {
                 kill_process_tree(pid).await;
             }
@@ -428,4 +457,18 @@ pub async fn run_worker(
         format!("worktree for PR #{pr_number} unregistered; directory deletion runs in background"),
     );
     finish(outcome, remote_sha);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_timeout_boundary() {
+        assert!(!worker_timed_out(Duration::ZERO));
+        assert!(!worker_timed_out(WORKER_TIMEOUT - Duration::from_secs(1)));
+        assert!(worker_timed_out(WORKER_TIMEOUT));
+        assert!(worker_timed_out(WORKER_TIMEOUT + Duration::from_secs(1)));
+        assert_eq!(WORKER_TIMEOUT, Duration::from_secs(3600));
+    }
 }
