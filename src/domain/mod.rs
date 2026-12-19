@@ -1,6 +1,6 @@
 //! Pure domain model. No TUI/IO dependencies: every function here is
 //! deterministic given its inputs, which is what makes the tracking
-//! engine unit-testable without GitHub or OpenCode.
+//! engine unit-testable without GitHub or any worker backend CLI.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

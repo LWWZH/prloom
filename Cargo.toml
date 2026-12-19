@@ -7,12 +7,12 @@ edition = "2021"
 # is latest stable). Bump together with Rust releases; CI verifies this
 # exact toolchain.
 rust-version = "1.100"
-description = "Track your own open GitHub PRs and dispatch isolated OpenCode workers to fix actionable problems."
+description = "Track your own open GitHub PRs and dispatch isolated AI coding-agent workers (OpenCode, Claude Code, Codex, or Copilot CLI) to fix actionable problems."
 license = "MIT"
 authors = ["LWWZH"]
 repository = "https://github.com/LWWZH/prloom"
 readme = "README.md"
-keywords = ["github", "opencode", "pull-requests", "tui", "automation"]
+keywords = ["github", "pull-requests", "tui", "automation", "ai-agents"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]

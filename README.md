@@ -4,7 +4,8 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/rust-1.100%2B-orange.svg)
 
-Track your own open GitHub PRs and dispatch isolated OpenCode workers to fix
+Track your own open GitHub PRs and dispatch isolated workers — using OpenCode
+by default, or Claude Code, Codex, or Copilot CLI if you select them — to fix
 actionable problems.
 
 **Status:** pre-1.0 (`0.1.x`) — APIs, settings, and state schema may change
@@ -25,8 +26,9 @@ between minor releases.
 
 Prloom is a single-binary Rust TUI. It polls GitHub for the open PRs authored
 by `@me` in a repository, evaluates each one, and — when auto-resolve is
-enabled, or when you press `r` — sends an isolated OpenCode worker into a
-per-PR git worktree to fix issues such as merge conflicts, failing CI, and
+enabled, or when you press `r` — sends an isolated worker (the backend
+selected in Settings, OpenCode by default) into a per-PR git worktree to fix
+issues such as merge conflicts, failing CI, and
 unresolved review feedback. Fixes are committed and pushed back to each PR's
 own head branch (never force-pushed, never to the base branch).
 
@@ -39,7 +41,8 @@ own head branch (never force-pushed, never to the base branch).
 
 ```
 start Prloom → render the Dashboard immediately
-  → probe git/gh/opencode, discover the repo (upstream remote, else origin),
+  → probe git/gh/every worker backend CLI (only the selected one is required),
+    discover the repo (upstream remote, else origin),
     load per-repo state, recover interrupted workers, check gh auth
   → poll gh every 60s (default) for @me's open PRs
       (split queries + batched per-PR details; degraded rows are
@@ -52,7 +55,9 @@ start Prloom → render the Dashboard immediately
                       → worker queue (concurrency-capped, default 3)
                       → revalidate with a targeted fresh fetch
                       → isolated git worktree at the PR head SHA
-                      → opencode run --auto --format json
+                      → selected backend CLI (opencode run --auto --format json /
+                        claude -p … / codex exec … / copilot -p …; argv table in
+                        src/worker/backend.rs)
                         with a minimal first line
                         ("Resolve PR #N: <categories>") plus a static
                         one-pass scope: fix in code, then exit.
@@ -65,8 +70,11 @@ start Prloom → render the Dashboard immediately
 ```
 
 Worker outcomes are judged by the **remote head SHA**, not by the agent's
-exit code. A round counts only once OpenCode actually starts — worktree or
-spawn failures are uncounted infrastructure failures.
+exit code. A round counts only once the selected worker backend actually
+starts — worktree or spawn failures are uncounted infrastructure failures.
+The prompt, one-pass scope, timeout, fallback commit/push, and verdict are
+identical for every backend; only the spawned program and its argv differ,
+and a backend's output is never parsed.
 
 ### What counts as actionable
 
@@ -108,9 +116,11 @@ budget) continues until the reviewer comments on the new head.
   ref (preserving SSH/HTTPS transport), never to the base branch, and never
   force-pushes. You must hold `WRITE`, `ADMIN`, or `MAINTAIN` permission on
   the PR head repository; otherwise the PR is shown but never dispatched.
-- **Minimal worker prompt, one pass only.** The prompt's first line contains
-  only the PR number and the actionable categories (`conflict`, `CI failures`,
-  `reviews`); no CI logs, review text, or other GitHub content is interpolated
+- **Minimal worker prompt, one pass only.** Identical for every backend
+  (OpenCode, Claude Code, Codex, Copilot CLI). The prompt's first line
+  contains only the PR number and the actionable categories (`conflict`,
+  `CI failures`, `reviews`); no CI logs, review text, or other GitHub content
+  is interpolated
   into it — the agent investigates the PR itself inside the worktree. A static
   scope block then bounds the run: fix the listed categories in code, verify
   locally, and exit immediately. The worker must not wait on, watch, or poll
@@ -128,8 +138,22 @@ Prloom does not install or authenticate these for you:
 
 - **git** on `PATH`
 - **GitHub CLI (`gh`)**, authenticated with the `repo` scope: `gh auth login`
-- **OpenCode** on `PATH` (workers are launched as
-  `opencode run --auto --format json --title <…> <prompt>`)
+- **One worker backend CLI** on `PATH`, selected in Settings (default
+  OpenCode). Only the selected backend is required; the others may be missing
+  without warnings or badges:
+
+  | Backend (Settings) | Program | Auth (Prloom reads/stores/logs none of it) |
+  |---|---|---|
+  | OpenCode (default) | `opencode` | OpenCode's own login/environment |
+  | Claude Code | `claude` | Claude Code's own subscription login |
+  | Codex | `codex` | Codex's saved CLI login/environment |
+  | Copilot CLI | `copilot` | Copilot CLI's own login, or its token environment variables |
+
+  Workers are launched as `opencode run --auto --format json --title <…>
+  <prompt>`, `claude -p <prompt> --output-format stream-json …`,
+  `codex exec --ephemeral --sandbox workspace-write --json <prompt>`, or
+  `copilot -p <prompt> --autopilot …` respectively (exact argv pinned in
+  `src/worker/backend.rs`). Prloom installs and authenticates none of these.
 
 Missing dependencies do not prevent the TUI from starting: they are reported
 in the header banner, the Settings tab, and the Logs, so you can inspect the
@@ -165,7 +189,7 @@ Four tabs — press `1`–`4`, or `Tab` / `Shift+Tab` to cycle:
 | `A` | Toggle auto-resolve (every tab; persisted; lowercase `a` is a Dashboard-only alias) |
 | `C` | Scan Prloom worktrees and, after a `y` confirmation, remove orphans and stale registrations (running workers are never touched; unfinished agent work in an orphan is lost) |
 | `?` / `Esc` | Toggle/close the in-app help (`↑↓`/`PgUp`/`PgDn` scroll it) |
-| `q` / `Ctrl+C` | Quit gracefully: running workers are cancelled (their OpenCode process trees are stopped and outcomes recorded), queued workers are dropped, and Prloom exits once they report back (up to a 30s grace period). Press `q` again to force immediate exit |
+| `q` / `Ctrl+C` | Quit gracefully: running workers are cancelled (their worker process trees are stopped and outcomes recorded), queued workers are dropped, and Prloom exits once they report back (up to a 30s grace period). Press `q` again to force immediate exit |
 
 Dashboard filter chips are toggled with letter keys and combined; `Space`
 clears all filters:
@@ -209,6 +233,7 @@ immediately) and are clamped to sane ranges on load:
 | Automatic round limit | 3 | 0–20 |
 | PR poll interval | 60s | 5–3600s |
 | Settlement timeout | 30m | 1–1440m (warning only) |
+| Worker backend | OpenCode | OpenCode / Claude Code / Codex / Copilot CLI (`←→` cycles; only the selected CLI must be installed and authenticated) |
 
 ## Data locations
 
@@ -219,8 +244,8 @@ location is available, `./.prloom-data/<host>/<owner>/<repo>/` is used):
 
 - `state.json` — settings, episode/round counters, dispatch signatures, and
   the worker registry (written atomically via tmp+rename, schema-versioned)
-- `logs/worker-*.log` — full OpenCode stdout/stderr per worker
-  (`logs/cleanup.log` records worktree deletions)
+- `logs/worker-*.log` — full stdout/stderr of the selected backend CLI per
+  worker (`logs/cleanup.log` records worktree deletions)
 - `worktrees/` — one detached worktree per worker round, removed afterwards
 
 On restart, settings, episodes, and dedup state are restored; worktrees from
@@ -262,7 +287,8 @@ src/
                 the single gate that may authorize dispatch
   github/       all GitHub access via the gh CLI (no own auth)
   git/          repo discovery, remote parsing, worktrees, push destination
-  worker/       queue, one-pass minimal prompt, OpenCode executor lifecycle
+  worker/       queue, one-pass minimal prompt, multi-backend executor
+                lifecycle (backend.rs holds the per-backend argv table)
   persistence/  atomic JSON state under the per-repo data root
   config/       settings
   command.rs    the single place short-lived commands spawn
@@ -285,7 +311,8 @@ serde/serde_json, clap, thiserror, chrono, unicode-width.
 | Actionable PR never auto-queues | Auto-resolve is probably OFF — check the header banner, press `A` (or `a` on the Dashboard, or use Settings row 1), or press `r` to resolve manually. |
 | "budget exhausted" | The automatic rounds for this episode are used up. Press `r` for a manual extra round (still gated), or wait for the PR to settle clean (*Waiting Merge*), which ends the episode. |
 | Worker never starts, queue grows | Concurrency cap reached, or revalidation keeps failing/settling — see In Progress and Logs for the exact gate reason. |
-| Dependency shown as missing | Install `git`, `gh`, or `opencode` and authenticate with `gh auth login`; see the exact probe error in Logs/Settings. |
+| Dependency shown as missing | Install `git` and `gh` (`gh auth login` for `gh` itself), plus the backend selected in Settings (row 6) — only that CLI is required. See the exact probe error in Logs/Settings. |
+| Selected backend CLI missing / not authenticated | Prloom never installs, authenticates, or reads keys/tokens for any backend — install the selected CLI (`opencode` / `claude` / `codex` / `copilot`) and log in with its own commands. A missing backend binary fails its spawn attempt as an uncounted infrastructure failure (no round counted, no suppression; later polls retry once the CLI is back). An expired/missing login instead surfaces as a worker that exits without pushing, which is counted and suppresses same-signature auto-redispatch. |
 | Corrupt state file | The load error is logged in Logs and Prloom starts with defaults instead of panicking. Fix or delete the `state.json` noted in the log entry. |
 | All workers fail with "worktree creation failed" | A repo hook (e.g. `post-checkout`) whose backing binary has vanished can make `git worktree add` exit 127. Prloom disables hooks for its own git operations and verifies HEAD, and treats failures as uncounted infrastructure failures with retry on later polls — but the worker agent's own commits may still trip the broken hook. Repair the hooks in the main checkout (e.g. re-run `prek install`). |
 | Leftover worktree directories | Agent-installed `node_modules` trees can exceed Windows path limits; cleanup can be slow. In the In Progress → Worktrees pane, leftovers are classified (orphan / missing); press `C` and confirm `y` to unregister and delete them. |
@@ -295,7 +322,10 @@ serde/serde_json, clap, thiserror, chrono, unicode-width.
 Process-tree termination uses `taskkill /T` on Windows (and signals the
 worker's pid directly elsewhere); paths follow `%LOCALAPPDATA%`; commands
 never go through a shell, so paths with spaces are safe. The terminal is
-restored on exit and via a panic hook.
+restored on exit and via a panic hook. If a backend CLI is installed only as
+a `.cmd`/`.bat` shim (common for npm installs), Prloom spawns it by explicit
+path with the multi-line prompt whitespace-flattened — batch shims cannot
+receive multi-line arguments — while `.exe` installs get the prompt intact.
 
 ## License
 

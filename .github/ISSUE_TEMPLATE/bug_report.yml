@@ -38,6 +38,6 @@ body:
   - type: input
     attributes:
       label: Environment
-      description: "e.g. Prloom 0.1.0, Windows 11 / ubuntu 24.04 / macOS 15, Windows Terminal 80x24, git/gh/opencode versions (run `git --version`, `gh --version`, `opencode --version`)"
+      description: "e.g. Prloom 0.1.0, Windows 11 / ubuntu 24.04 / macOS 15, Windows Terminal 80x24, git/gh versions plus the version of the worker backend selected in Settings row 6 (run `git --version`, `gh --version`, and e.g. `opencode --version`)"
     validations:
       required: true

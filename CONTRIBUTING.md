@@ -11,8 +11,11 @@ complete contributor reference in the repo.
 - **Latest stable Rust (currently ≥ 1.100)** — Prloom tracks latest stable
   only; older versions are not supported. CI verifies the declared floor.
 - To *run* the app against a real repository you also need `git`, an
-  authenticated `gh` (`gh auth login`, needs the `repo` scope), and
-  `opencode` on `PATH`. **Tests need none of these and no network.**
+  authenticated `gh` (`gh auth login`, needs the `repo` scope), and the
+  worker backend CLI selected in Settings (row 6; default `opencode`, or
+  `claude` / `codex` / `copilot`) on `PATH`, authenticated with that CLI's
+  own login. Only the selected backend is required. **Tests need none of
+  these and no network.**
 
 ## Setup
 
@@ -27,7 +30,7 @@ cargo build
 ```bash
 cargo fmt --check            # formatting (rustfmt, edition 2021)
 cargo check
-cargo test                   # 100 in-module unit tests + tests/smoke.rs (2)
+cargo test                   # 131 in-module unit tests + tests/smoke.rs (2)
 cargo test <name-substr>     # single test, e.g. cargo test settling_blocks
 cargo clippy --all-targets   # must stay warning-free (CI denies warnings)
 cargo build --release        # target/release/prloom[.exe]; only arg is --cwd

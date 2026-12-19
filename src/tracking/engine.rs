@@ -123,9 +123,9 @@ impl TrackerState {
         self.last_stop_reason = Some("waiting merge: episode complete".into());
     }
 
-    /// Record that OpenCode actually started (spec §9.4): only now does a
-    /// round count. The first manual dispatch of an episode consumes auto
-    /// budget; manual dispatches beyond the budget are counted separately
+    /// Record that the selected worker backend actually started (spec §9.4):
+    /// only now does a round count. The first manual dispatch of an episode
+    /// consumes auto budget; manual dispatches beyond the budget are counted separately
     /// and never restore it.
     pub fn record_round_started(
         &mut self,
@@ -154,7 +154,7 @@ impl TrackerState {
 }
 
 /// Outcome of a finished worker, judged by actual remote state (spec §10.8),
-/// not by the OpenCode exit code alone.
+/// not by the selected backend's exit code alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerOutcome {
     /// Remote head moved since dispatch -> enter settlement.
@@ -169,7 +169,7 @@ pub enum WorkerOutcome {
     CancelledAfterPush { remote_sha: String },
     /// Push refused (typically because the remote moved externally).
     PushRejected { remote_sha: Option<String> },
-    /// Infrastructure failure before OpenCode started; never counted.
+    /// Infrastructure failure before the selected backend started; never counted.
     InfraFailed { message: String },
 }
 

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Pluggable worker backends: in addition to OpenCode (still the default),
+  workers can now run under Claude Code, OpenAI Codex, or GitHub Copilot
+  CLI, selected with the new persisted **Worker backend** setting
+  (Settings row 6). Only the selected CLI must be installed and
+  authenticated (each CLI's own login/environment; Prloom reads, stores,
+  and logs no keys or tokens), and unselected missing CLIs never warn.
+  Round counting, suppression, settlement, cancellation, recovery, the
+  60m timeout, fallback commit/push, and the remote-head-SHA verdict are
+  identical for every backend.
+
 ### Changed
 
 - Minimum Rust version raised to 1.100 (latest stable). Prloom now tracks

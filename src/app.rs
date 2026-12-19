@@ -1768,7 +1768,7 @@ impl App {
     /// Unified quit path for `q` and Ctrl+C. With no workers running
     /// or queued this is the immediate exit. Otherwise it starts
     /// graceful shutdown: queue dropped (not counted), every running
-    /// worker cancelled (executor tree-kills OpenCode and records
+    /// worker cancelled (executor tree-kills the selected backend and records
     /// the outcome), and the loop stays alive until all `Finished`
     /// events arrive or `SHUTDOWN_GRACE` expires. A second call
     /// forces immediate tree-kills of the tracked PIDs.

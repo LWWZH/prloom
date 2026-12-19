@@ -1,15 +1,16 @@
 # Prloom — agent instructions
 
 Single-binary Rust TUI (`src/main.rs`; no lib crate) tracking `@me`'s open GitHub PRs
-and dispatching isolated OpenCode workers into per-PR git worktrees. Code comments cite
-a `spec §…` not in this repo — treat comments + tests as the spec.
+and dispatching isolated workers (selected backend CLI, default OpenCode) into
+per-PR git worktrees. Code comments cite a `spec §…` not in this repo — treat
+comments + tests as the spec.
 
 ## Commands
 
 ```bash
 cargo fmt --check            # rustfmt (edition 2021)
 cargo check
-cargo test                   # 100 in-module unit tests + tests/smoke.rs (2, via CARGO_BIN_EXE_prloom)
+cargo test                   # 131 in-module unit tests + tests/smoke.rs (2, via CARGO_BIN_EXE_prloom)
 cargo test <name-substr>     # single test, e.g. cargo test settling_blocks
 cargo clippy --all-targets   # must stay warning-free
 cargo build --release        # target/release/prloom[.exe]; only CLI arg is --cwd <repo>
@@ -23,8 +24,12 @@ the pin in `Cargo.toml` + `ci.yml` together, and keep `rust-version` ≥ every l
 `rust_version` per `cargo metadata`). The dev toolchain is 1.100.1, matching the floor, so new
 std APIs are usable only if they exist in the declared version — keep the pinned CI job green.
 Runtime externals
-(`git`, authenticated `gh` with `repo` scope, `opencode`) are not installed/authenticated
-by the app; missing deps still start the TUI (banner + Logs) so the problem is inspectable.
+(`git`, authenticated `gh` with `repo` scope, and the *selected* worker backend CLI —
+`opencode`/`claude`/`codex`/`copilot`, each with its own login) are not
+installed/authenticated by the app, and Prloom reads/stores/logs no backend keys or
+tokens. All four backends are probed at startup prep so switching is instant, but
+only the selected one gates `required_present` — unselected missing CLIs never warn
+or badge. Missing deps still start the TUI (banner + Logs) so the problem is inspectable.
 
 ## Architecture
 
@@ -49,19 +54,27 @@ by the app; missing deps still start the TUI (banner + Logs) so the problem is i
   `decide()` (not counted). Don't gate only at enqueue/refresh (in-flight revalidations slip
   through) or purge the queue bypassing `decide()`; toggling must not reset budgets or
   `suppress_signature`. Settings rows are coupled in four places: `draw_settings` rows vec
-  *and* its `Length(7)` block height, the `adjust_setting` match, and the `.min(4)` selection
-  clamp — change all together. In `handle_key` the guard order is load-bearing (Ctrl+C →
-  shutting_down → init_in_flight → search → cleanup modal → fatal error, where `r` = retry
+  *and* its `Length(8)` block height (6 rows, indices 0–5), the `adjust_setting` match
+  (arm 5 cycles `worker_backend`), and the `.min(5)` selection clamp — change all together.
+  Backend cycling snapshots into `WorkerJob` at dispatch, so running workers keep their
+  backend and toggling touches no budgets/dedup state. In `handle_key` the guard order is
+  load-bearing (Ctrl+C → shutting_down → init_in_flight → search → cleanup modal →
+  fatal error, where `r` = retry
   discovery → `C` → `?`/`q`/tabs → help → global `r`/`A` → tab handlers); guards answer action
   keys with `set_status` (⚠ persists, info expires after `STATUS_INFO_TTL`) instead of dropping
   them, and feedback goes only in the status-bar row (`draw_status_bar`), never the header line.
 - `github/client.rs` — all GitHub access via `gh` only (no own auth).
-- `worker/` — `executor.rs` lifecycle (worktree → `opencode run --auto --format json` →
-  fallback commit/push → outcome event; long-lived spawn bypasses `command.rs` by design,
-  pipes drained by pumps aborted after 5 s); `manager.rs` queue types + `decide_outcome`.
+- `worker/` — `backend.rs` is the argv table (`WorkerBackend::build_args`, `label`/
+  `program`/`version_args`, cycle order, tolerant serde; per-backend argv pinned by tests
+  there, trust decisions in the `build_args` arm comments); `executor.rs` lifecycle is
+  backend-generic (worktree → `resolve_program` → selected backend spawn → fallback
+  commit/push → outcome event; long-lived spawn bypasses `command.rs` by design,
+  pipes drained by pumps aborted after 5 s, output never parsed); `manager.rs` queue
+  types + `decide_outcome`. Backend selection is not a dispatch concern — `decide()`
+  is untouched by it; the backend is snapshotted from Settings at dispatch.
 - `command.rs` — only place *short-lived* commands spawn (`CommandRunner`; `FakeRunner` for
   tests, keyed by exact program name only — no per-arg/cwd variation). Exceptions: executor's
-  `opencode` spawn, `kill_process_tree` (`taskkill /T`), `app.rs` browser openers.
+  selected-backend spawn, `kill_process_tree` (`taskkill /T`), `app.rs` browser openers.
 
 ## Hard-won facts (do not regress)
 
@@ -88,10 +101,31 @@ by the app; missing deps still start the TUI (banner + Logs) so the problem is i
   the tree in retried `spawn_blocking` background (`logs/cleanup.log`;
   `WorktreeDeleted { error }` after `Finished`). Scan matching uses `Path` equality (git
   emits `C:/…`, Prloom `C:\…`, equal as paths) — don't string-compare.
-- **Round counting:** only an actual OpenCode spawn counts (`RoundStarted` →
-  `record_round_started`). Worktree/spawn failures are uncounted `InfraFailed` (no dedup
-  suppression); crash/no-change/cancel/push-reject suppress same-signature auto-redispatch.
-  Startup recovery sets `suppress_signature` for interrupted workers (`try_discover`).
+- **Round counting:** only an actual selected-backend spawn counts (`RoundStarted` →
+  `record_round_started`), identically for all four backends. Worktree/spawn failures
+  are uncounted `InfraFailed` (no dedup suppression); crash/no-change/cancel/push-reject
+  suppress same-signature auto-redispatch. Startup recovery sets `suppress_signature`
+  for interrupted workers (`try_discover`).
+- **Backend argv/trust (final per #9/#10/#11; amendments are deliberate, test-pinned
+  changes in `backend.rs`):** OpenCode argv is byte-identical to the historical spawn.
+  Claude: `-p … --output-format stream-json --verbose --dangerously-skip-permissions`,
+  deliberately no `--bare` (ignores subscription login, needs an API key); accepted
+  residual — project `.claude/settings.json` hooks + `.mcp.json` load in untrusted
+  folders. Codex: `exec --ephemeral --sandbox workspace-write --json …`; no
+  `--full-auto` (removed upstream), no `danger-full-access`, agent network stays off,
+  no `--trust` (project config/MCP stay unloaded for ephemeral worktree paths).
+  Copilot: `-p … --autopilot --yolo --no-ask-user --max-autopilot-continues 10
+  --output-format json --no-auto-update --disable-builtin-mcps --deny-tool
+  'shell(git push)'`; no `--trust-folder` (PR-branch hooks/MCP/plugins stay unloaded),
+  no `--assisted-approval`; accepted residual — the shell tool can still run `gh`
+  write subcommands (scope suffix is advisory for every backend). Only OpenCode is
+  live-verified so far; live QA rows for the other three are tracked in #12.
+- **Windows backend shims (#8 spike):** bare `.cmd` names do not spawn (CreateProcess
+  PATH search skips them), `cmd.exe /C` truncates a multi-line prompt at the first
+  newline, and an explicit `.cmd` path rejects multi-line args. `resolve_program`
+  (shared by `command.rs` and the executor) prefers `<program>.exe`, then explicit
+  `.cmd`/`.bat` paths, else the bare name (spawn failure → uncounted `InfraFailed`);
+  the executor whitespace-flattens the prompt **only** for batch-shim spawns.
 - **Settlement timeout is warn-only:** it logs once per episode but never opens the gate —
   no dispatch (auto/manual) until new-head checks are terminal AND mergeable != UNKNOWN.
 - **Worker prompt is contractually minimal + one-pass** (first line PR number + categories

@@ -2086,16 +2086,28 @@ mod tests {
                 "Tools line missing {program}:\n{frame}"
             );
         }
+        // Every backend label (incl. the longest, "Copilot CLI") and
+        // the cycle hint must fit at 80 cols (#12 QA row: Settings
+        // row 6 not clipped).
+        for backend in WorkerBackend::ALL {
+            app.settings.worker_backend = backend;
+            let frame = rendered_frame(&app, 80, 24);
+            assert!(
+                frame.contains(backend.label()),
+                "backend label {} missing at 80x24:\n{frame}",
+                backend.label()
+            );
+            assert!(
+                frame.contains("←→ cycle"),
+                "backend hint clipped at 80 cols for {}:\n{frame}",
+                backend.label()
+            );
+        }
         app.settings.worker_backend = WorkerBackend::Copilot;
         let frame = rendered_frame(&app, 80, 24);
         assert!(
             frame.contains("Copilot CLI"),
             "selected backend label missing:\n{frame}"
-        );
-        // The hint must fit beside even the longest backend label.
-        assert!(
-            frame.contains("←→ cycle"),
-            "backend hint clipped at 80 cols:\n{frame}"
         );
         // The selected (missing) backend is verbose in Tools;
         // unselected ones stay compact.
@@ -2132,17 +2144,72 @@ mod tests {
 
     #[test]
     fn in_progress_row_shows_backend_label_at_80x24() {
-        let app = in_progress_app();
-        let frame = rendered_frame(&app, 80, 24);
-        let row = frame
-            .lines()
-            .find(|l| l.contains("PR #42"))
-            .expect("running worker row must render");
+        // Every backend label, including the longest ("Copilot CLI"),
+        // must survive on the row at 80 cols without pushing the
+        // status segment off (#12 QA row: In Progress backend label).
+        for backend in WorkerBackend::ALL {
+            let mut app = in_progress_app();
+            app.workers[0].backend = backend;
+            let frame = rendered_frame(&app, 80, 24);
+            let row = frame
+                .lines()
+                .find(|l| l.contains("PR #42"))
+                .expect("running worker row must render");
+            assert!(
+                row.contains(backend.label()),
+                "backend {} missing from row: {row:?}",
+                backend.label()
+            );
+            assert!(
+                row.contains("Running"),
+                "status pushed off row for {}: {row:?}",
+                backend.label()
+            );
+        }
+    }
+
+    #[test]
+    fn header_deps_line_shows_selected_backend_at_noncompact_size() {
+        // Non-compact header line 2 carries `Deps: <summary>` for the
+        // *selected* backend only (`DepsStatus::summary`). At 80x24 the
+        // header compacts to one line and deps detail lives in the
+        // banner/badge/Settings instead (covered by the badge test).
+        let mut app = App::new(PathBuf::from("."));
+        app.deps.git = Some("git 2.0".into());
+        app.deps.gh = Some("gh 2.0".into());
+        // All four backend CLIs missing (None).
+        for backend in WorkerBackend::ALL {
+            app.settings.worker_backend = backend;
+            let frame = rendered_frame(&app, 150, 40);
+            let row = frame
+                .lines()
+                .find(|l| l.contains("Deps:"))
+                .expect("non-compact header must show a Deps line");
+            assert!(
+                row.contains(&format!("{} MISSING", backend.program())),
+                "selected backend {} missing from Deps line: {row:?}",
+                backend.program()
+            );
+        }
+    }
+
+    #[test]
+    fn help_text_is_backend_generic() {
+        // #12 acceptance: no user-facing string may claim OpenCode is
+        // the only worker. HELP_TEXT speaks of "the selected worker
+        // CLI" + Settings row 6, never a specific backend.
         assert!(
-            row.contains("OpenCode"),
-            "backend missing from row: {row:?}"
+            !HELP_TEXT.contains("OpenCode"),
+            "HELP_TEXT must not name a single backend:\n{HELP_TEXT}"
         );
-        assert!(row.contains("Running"), "status pushed off row: {row:?}");
+        assert!(
+            HELP_TEXT.contains("selected worker CLI"),
+            "HELP_TEXT must generalise the round-counting line:\n{HELP_TEXT}"
+        );
+        assert!(
+            HELP_TEXT.contains("Settings row 6"),
+            "HELP_TEXT must point at the Worker backend setting:\n{HELP_TEXT}"
+        );
     }
 
     #[test]
