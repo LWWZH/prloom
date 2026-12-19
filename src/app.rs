@@ -285,6 +285,8 @@ pub struct App {
     pub detail_expanded: bool,
     /// Scroll offset (lines) into the expanded Details pane.
     pub detail_scroll: usize,
+    /// Unified In Progress selection index: running workers first,
+    /// then queued entries (see `selection_index`).
     pub worker_selected: usize,
     pub show_full_log: bool,
     pub log_filter_pr: Option<u64>,
@@ -608,15 +610,41 @@ impl App {
         self.log_scroll = self.log_scroll.min(log_total);
     }
 
+    /// Clamped index into the unified In Progress selection:
+    /// running workers first (in `workers` order), then queued
+    /// entries (in queue order). `None` when nothing is selectable.
+    /// `worker_selected == usize::MAX` (the `End` sentinel) clamps
+    /// to the last entry, as do overshooting page keys.
+    pub fn selection_index(&self) -> Option<usize> {
+        let total = self.running_count() + self.queue.len();
+        if total == 0 {
+            None
+        } else {
+            Some(self.worker_selected.min(total - 1))
+        }
+    }
+
+    /// The selected running worker, or `None` when the selection is
+    /// on a queued entry (or nothing is selectable).
     pub fn selected_worker(&self) -> Option<&WorkerInfo> {
+        let sel = self.selection_index()?;
+        if sel >= self.running_count() {
+            return None;
+        }
         let running: Vec<&WorkerInfo> = self
             .workers
             .iter()
             .filter(|w| w.status.is_running())
             .collect();
-        running
-            .get(self.worker_selected.min(running.len().saturating_sub(1)))
-            .copied()
+        running.get(sel).copied()
+    }
+
+    /// The selected queued entry as `(queue_index, entry)`, or
+    /// `None` when the selection is on a running worker.
+    pub fn selected_queued(&self) -> Option<(usize, &QueuedDispatch)> {
+        let sel = self.selection_index()?;
+        let idx = sel.checked_sub(self.running_count())?;
+        self.queue.get(idx).map(|q| (idx, q))
     }
 
     /// All Prloom-managed worktrees for the In Progress pane, merged
@@ -1626,19 +1654,28 @@ impl App {
     }
 
     fn cancel_selected_worker(&mut self) {
-        if let Some(w) = self.selected_worker() {
-            let id = w.id.clone();
-            let prn = w.pr_number;
-            w.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
-            if let Some(wm) = self.workers.iter_mut().find(|w| w.id == id) {
-                wm.status = WorkerStatus::Cancelling;
+        let Some(sel) = self.selection_index() else {
+            self.set_status("no running or queued worker to cancel");
+            return;
+        };
+        if sel < self.running_count() {
+            if let Some(w) = self.selected_worker() {
+                let id = w.id.clone();
+                let prn = w.pr_number;
+                w.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                if let Some(wm) = self.workers.iter_mut().find(|w| w.id == id) {
+                    wm.status = WorkerStatus::Cancelling;
+                }
+                self.log_warn(Some(prn), format!("cancelling worker {id} for PR #{prn} (running worker counts as a used round; same signature suppressed)"));
+                self.set_status(format!("cancelling {id}…"));
             }
-            self.log_warn(Some(prn), format!("cancelling worker {id} for PR #{prn} (running worker counts as a used round; same signature suppressed)"));
-            self.set_status(format!("cancelling {id}…"));
             return;
         }
-        if let Some(q) = self.queue.first().cloned() {
-            self.queue.remove(0);
+        // Queued entry: it never started, so removing it counts no
+        // round and touches no tracker/budget/suppression state.
+        let qi = sel - self.running_count();
+        if qi < self.queue.len() {
+            let q = self.queue.remove(qi);
             self.log_warn(
                 Some(q.pr_number),
                 format!(
@@ -1647,8 +1684,8 @@ impl App {
                 ),
             );
             self.set_status(format!("cancelled queued PR #{}", q.pr_number));
-        } else {
-            self.set_status("no running or queued worker to cancel");
+            let total = self.running_count() + self.queue.len();
+            self.worker_selected = if total == 0 { 0 } else { sel.min(total - 1) };
         }
     }
 
@@ -1975,12 +2012,15 @@ impl App {
                     self.worker_selected = self.worker_selected.saturating_sub(1);
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    self.worker_selected += 1;
+                    // Saturating: `End` sets usize::MAX as a sentinel.
+                    self.worker_selected = self.worker_selected.saturating_add(1);
                 }
                 KeyCode::PageUp => {
                     self.worker_selected = self.worker_selected.saturating_sub(PAGE_STEP);
                 }
-                KeyCode::PageDown => self.worker_selected += PAGE_STEP,
+                KeyCode::PageDown => {
+                    self.worker_selected = self.worker_selected.saturating_add(PAGE_STEP);
+                }
                 KeyCode::Home => self.worker_selected = 0,
                 KeyCode::End => self.worker_selected = usize::MAX,
                 KeyCode::Enter => self.show_full_log = !self.show_full_log,
@@ -2224,10 +2264,13 @@ impl App {
                     if self.tick % 25 == 0 && self.repo.is_some() && !self.shutting_down {
                         self.spawn_worktree_scan(&worktree_tx, false);
                     }
-                    // Clamp worker selection.
-                    let running = self.workers.iter().filter(|w| w.status.is_running()).count();
-                    if running == 0 { self.worker_selected = 0; }
-                    self.worker_selected = self.worker_selected.min(running.saturating_sub(1));
+                    // Clamp the unified running+queued selection.
+                    let total = self.running_count() + self.queue.len();
+                    self.worker_selected = if total == 0 {
+                        0
+                    } else {
+                        self.worker_selected.min(total - 1)
+                    };
                     self.clamp_scrolls();
                     // Also try to fill free slots from the queue.
                     self.spawn_revalidations(&reval_tx);
@@ -2316,6 +2359,15 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             round_label: "r1".into(),
             pid: Some(1234),
+        }
+    }
+
+    fn test_queued(pr_number: u64) -> QueuedDispatch {
+        QueuedDispatch {
+            pr_number,
+            source: DispatchSource::Auto,
+            enqueued_at: Utc::now(),
+            categories: "ci".into(),
         }
     }
 
@@ -2652,6 +2704,90 @@ mod tests {
             app.status_message.as_deref(),
             Some("no running or queued worker to cancel")
         );
+    }
+
+    #[tokio::test]
+    async fn in_progress_down_crosses_into_queue_and_x_cancels_selected_queued() {
+        let (mut app, _dir) = test_app();
+        app.tab = Tab::InProgress;
+        app.workers
+            .push(test_worker(42, PathBuf::from("/data/worktrees/pr42-x")));
+        app.queue = vec![test_queued(7), test_queued(8), test_queued(9)];
+        // Index 0 is the running worker; Down twice lands on queued PR #8.
+        press_key(&mut app, KeyCode::Down).await;
+        assert_eq!(app.selected_queued().map(|(_, q)| q.pr_number), Some(7));
+        press_key(&mut app, KeyCode::Down).await;
+        assert_eq!(app.selected_queued().map(|(_, q)| q.pr_number), Some(8));
+        press_key(&mut app, KeyCode::Char('x')).await;
+        let queued: Vec<u64> = app.queue.iter().map(|q| q.pr_number).collect();
+        assert_eq!(queued, vec![7, 9], "only the selected queued PR is removed");
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("cancelled queued PR #8")
+        );
+        // The running worker is untouched, and selection clamps onto #9.
+        let w = &app.workers[0];
+        assert!(!w.cancel.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(w.status, WorkerStatus::Running);
+        assert_eq!(app.selected_queued().map(|(_, q)| q.pr_number), Some(9));
+    }
+
+    #[tokio::test]
+    async fn in_progress_x_on_running_cancels_worker_not_queue() {
+        let (mut app, _dir) = test_app();
+        app.tab = Tab::InProgress;
+        app.workers
+            .push(test_worker(42, PathBuf::from("/data/worktrees/pr42-x")));
+        app.queue = vec![test_queued(7)];
+        press_key(&mut app, KeyCode::Char('x')).await;
+        let w = &app.workers[0];
+        assert!(w.cancel.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(w.status, WorkerStatus::Cancelling);
+        assert_eq!(app.queue.len(), 1, "queue entry must survive");
+        assert_eq!(app.status_message.as_deref(), Some("cancelling w1-pr42…"));
+    }
+
+    #[tokio::test]
+    async fn in_progress_x_with_no_running_cancels_queue_head() {
+        let (mut app, _dir) = test_app();
+        app.tab = Tab::InProgress;
+        app.queue = vec![test_queued(7), test_queued(8)];
+        press_key(&mut app, KeyCode::Char('x')).await;
+        let queued: Vec<u64> = app.queue.iter().map(|q| q.pr_number).collect();
+        assert_eq!(queued, vec![8]);
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("cancelled queued PR #7")
+        );
+    }
+
+    #[tokio::test]
+    async fn in_progress_end_and_home_span_running_and_queued() {
+        let (mut app, _dir) = test_app();
+        app.tab = Tab::InProgress;
+        app.workers
+            .push(test_worker(42, PathBuf::from("/data/worktrees/pr42-x")));
+        app.queue = vec![test_queued(7), test_queued(8)];
+        press_key(&mut app, KeyCode::End).await;
+        assert!(app.selected_worker().is_none());
+        assert_eq!(app.selected_queued().map(|(_, q)| q.pr_number), Some(8));
+        // Down/PageDown after End must saturate on the sentinel, not
+        // overflow (debug panic / release wrap to the top).
+        press_key(&mut app, KeyCode::Down).await;
+        press_key(&mut app, KeyCode::PageDown).await;
+        assert_eq!(app.selected_queued().map(|(_, q)| q.pr_number), Some(8));
+        press_key(&mut app, KeyCode::Home).await;
+        assert_eq!(
+            app.selected_worker().map(|w| w.pr_number),
+            Some(42),
+            "Home returns to the first running worker"
+        );
+        assert!(app.selected_queued().is_none());
+        // Down into the queue, then Up crosses back to the running worker.
+        press_key(&mut app, KeyCode::Down).await;
+        assert_eq!(app.selected_queued().map(|(_, q)| q.pr_number), Some(7));
+        press_key(&mut app, KeyCode::Up).await;
+        assert_eq!(app.selected_worker().map(|w| w.pr_number), Some(42));
     }
 
     #[test]

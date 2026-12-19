@@ -1218,8 +1218,10 @@ fn draw_in_progress(frame: &mut Frame, app: &App, area: Rect) {
         items.push(ListItem::new(Line::from(spans)));
     }
     let mut state = ListState::default();
-    if !running.is_empty() {
-        state.select(Some(app.worker_selected.min(running.len() - 1)));
+    if let Some(sel) = app.selection_index() {
+        if sel < running.len() {
+            state.select(Some(sel));
+        }
     }
     frame.render_stateful_widget(
         List::new(items)
@@ -1247,16 +1249,15 @@ fn draw_in_progress(frame: &mut Frame, app: &App, area: Rect) {
         chunks[0].height.saturating_sub(2) as usize,
     );
 
-    let mut qlines: Vec<String> = Vec::new();
+    let mut qitems: Vec<ListItem> = Vec::new();
     if app.queue.is_empty() {
-        qlines.push(
-            "Queue empty. Entries are revalidated against fresh GitHub state right before starting."
-                .to_string(),
-        );
+        qitems.push(ListItem::new(
+            "Queue empty. Entries are revalidated against fresh GitHub state right before starting.",
+        ));
     }
     let qwidth = (chunks[1].width as usize).saturating_sub(2);
     for (i, q) in app.queue.iter().enumerate() {
-        qlines.push(truncate(
+        qitems.push(ListItem::new(truncate(
             &format!(
                 "{}. PR #{} · {} · enqueued {} · categories: {} · waiting for a free slot / revalidation",
                 i + 1,
@@ -1266,12 +1267,36 @@ fn draw_in_progress(frame: &mut Frame, app: &App, area: Rect) {
                 q.categories
             ),
             qwidth,
-        ));
+        )));
     }
-    frame.render_widget(
-        List::new(capped_items(qlines, chunks[1].height))
-            .block(styled_block(" Queued Workers (revalidated at start) ")),
+    let mut qstate = ListState::default();
+    if let Some(sel) = app.selection_index() {
+        if sel >= running.len() {
+            qstate.select(Some(sel - running.len()));
+        }
+    }
+    frame.render_stateful_widget(
+        List::new(qitems)
+            .block(styled_block(
+                " Queued Workers (revalidated at start · x: cancel selected) ",
+            ))
+            .highlight_symbol("> ")
+            .highlight_spacing(HighlightSpacing::Always)
+            .highlight_style(
+                Style::default()
+                    .fg(Color::White)
+                    .bg(Color::DarkGray)
+                    .add_modifier(Modifier::BOLD),
+            ),
         chunks[1],
+        &mut qstate,
+    );
+    draw_scrollbar(
+        frame,
+        chunks[1],
+        app.queue.len(),
+        qstate.offset(),
+        chunks[1].height.saturating_sub(2) as usize,
     );
 
     draw_worktrees(frame, app, chunks[2]);
@@ -1311,10 +1336,26 @@ fn draw_in_progress(frame: &mut Frame, app: &App, area: Rect) {
             )
         })
         .unwrap_or_else(|| {
-            (
-                "Select a running worker to see its output tail.".to_string(),
-                " Worker output (Enter: full log · x: cancel) ".to_string(),
-            )
+            if let Some((_, q)) = app.selected_queued() {
+                (
+                    truncate(
+                        &format!(
+                            "PR #{} queued via {} · enqueued {} · categories: {} — x cancels this queued entry (no round counted).",
+                            q.pr_number,
+                            q.source.label(),
+                            q.enqueued_at.format("%H:%M:%S"),
+                            q.categories
+                        ),
+                        (chunks[3].width as usize).saturating_sub(2),
+                    ),
+                    " Queued worker (x: cancel) ".to_string(),
+                )
+            } else {
+                (
+                    "Select a running worker to see its output tail.".to_string(),
+                    " Worker output (Enter: full log · x: cancel) ".to_string(),
+                )
+            }
         });
     frame.render_widget(
         Paragraph::new(tail_text)
@@ -1655,7 +1696,7 @@ Tabs: 1 Dashboard · 2 In Progress · 3 Logs · 4 Settings (←→ adjust in Set
 Dashboard: ↑↓/j/k select · PgUp/Dn page · Home/End first/last · Enter details (PgUp/Dn scrolls expanded Details)
            A toggle auto-resolve (global, persisted, default OFF; lowercase a also works on Dashboard) · f/F5 refresh · o open PR
            / search (number/title/branches) · 1..8 filter chips toggle, All clears
-In Progress: ↑↓ select · PgUp/Dn page · x cancel (queued: no round counted; running: counted, same-signature auto suppressed)
+In Progress: ↑↓ select running workers then queued PRs · PgUp/Dn page · x cancel selected (queued: that PR only, no round counted; running: counted, same-signature auto suppressed)
            Enter toggles compact/full worker output (always shows the latest lines).
            The Worktrees pane lists all Prloom worktrees: running / deleting / orphan / missing.
 Logs: ↑↓ scroll · PgUp/Dn page · Home newest · End oldest · p filter to selected PR · a show all (A still toggles auto-resolve)
@@ -1818,6 +1859,61 @@ mod tests {
             rows.push(row);
         }
         rows.join("\n")
+    }
+
+    fn in_progress_app() -> App {
+        use crate::tracking::engine::DispatchSource;
+        use crate::worker::manager::{QueuedDispatch, WorkerInfo, WorkerStatus};
+        use std::sync::{Arc, Mutex};
+        let mut app = App::new(PathBuf::from("."));
+        app.tab = Tab::InProgress;
+        app.workers.push(WorkerInfo {
+            id: "w1-pr42".into(),
+            pr_number: 42,
+            source: DispatchSource::Auto,
+            reasons: vec![],
+            dispatch_reasons: vec![],
+            dispatch_sha: "abc123".into(),
+            started_at: chrono::Utc::now(),
+            status: WorkerStatus::Running,
+            worktree_path: PathBuf::from("/data/worktrees/pr42-x"),
+            log_path: PathBuf::from("/tmp/worker.log"),
+            tail: Arc::new(Mutex::new(vec![])),
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            round_label: "r1".into(),
+            pid: Some(1234),
+        });
+        app.queue = [7, 8]
+            .into_iter()
+            .map(|pr_number| QueuedDispatch {
+                pr_number,
+                source: DispatchSource::Auto,
+                enqueued_at: chrono::Utc::now(),
+                categories: "ci".into(),
+            })
+            .collect();
+        app
+    }
+
+    #[test]
+    fn in_progress_highlight_moves_from_running_to_queued() {
+        let mut app = in_progress_app();
+        let frame = rendered_frame(&app, 80, 24);
+        assert!(
+            frame.contains("> 1. PR #42"),
+            "running worker highlighted at index 0:\n{frame}"
+        );
+        // Unified index 1 is the first queued PR (running count is 1).
+        app.worker_selected = 1;
+        let frame = rendered_frame(&app, 80, 24);
+        assert!(
+            frame.contains("> 1. PR #7"),
+            "queued PR highlighted in the queue pane:\n{frame}"
+        );
+        assert!(
+            frame.contains("PR #7 queued via"),
+            "output tail shows the queued placeholder:\n{frame}"
+        );
     }
 
     fn actionable_pr() -> PullRequestSnapshot {
