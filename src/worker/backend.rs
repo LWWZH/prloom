@@ -4,15 +4,15 @@
 //! for every backend; only the program and argv differ.
 //!
 //! OpenCode's argv is byte-identical to the historical spawn and
-//! Claude Code's was finalised in #9 (see its `build_args` arm).
-//! The Codex and Copilot shapes (#10, #11) remain provisional
-//! pending their spikes; the per-backend tests here pin every
-//! shape so amendments are deliberate, reviewed changes. Only
-//! OpenCode is live-verified today (Claude Code's live QA row is
-//! tracked in #12): selecting Codex or Copilot before its issue
-//! lands is best-effort. Windows `.cmd`-shim installs of any
-//! backend only receive a whitespace-flattened prompt (see the
-//! executor).
+//! Claude Code's and Codex's were finalised in #9 and #10
+//! respectively (see their `build_args` arms). The Copilot shape
+//! (#11) remains provisional pending its spike; the per-backend
+//! tests here pin every shape so amendments are deliberate,
+//! reviewed changes. Only OpenCode is live-verified today
+//! (Claude Code's and Codex's live QA rows are tracked in #12):
+//! selecting Copilot before its issue lands is best-effort.
+//! Windows `.cmd`-shim installs of any backend only receive a
+//! whitespace-flattened prompt (see the executor).
 
 use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -218,10 +218,27 @@ impl WorkerBackend {
                 "--verbose".into(),
                 "--dangerously-skip-permissions".into(),
             ],
-            // Provisional per #10: `--full-auto` is unsupported
-            // upstream; `workspace-write` is the automation sandbox.
+            // Final per #10: non-interactive `exec` with JSONL
+            // on stdout (progress on stderr) for the tail/log
+            // pumps; output is never parsed — the remote head
+            // SHA is the verdict. `--full-auto` is unsupported
+            // upstream, so `workspace-write` is the automation
+            // sandbox (deliberately not `danger-full-access`,
+            // reserved for isolated CI/container environments).
+            // `--ephemeral` skips persisting a session rollout
+            // file per round: Prloom never resumes workers, and
+            // saved CLI auth is still reused. Deliberately no
+            // `-c sandbox_workspace_write.network_access=true`
+            // (agent network stays off; Prloom's own fallback
+            // commit/push runs outside the agent), no `--trust`
+            // (project config/MCP stay unloaded for ephemeral
+            // per-PR worktree paths rather than persisting trust
+            // for PR-repo content), and no
+            // `--skip-git-repo-check` (the worktree is a git
+            // repository). Spike outcomes recorded on #10.
             WorkerBackend::Codex => vec![
                 "exec".into(),
+                "--ephemeral".into(),
                 "--sandbox".into(),
                 "workspace-write".into(),
                 "--json".into(),
@@ -288,11 +305,42 @@ mod tests {
     }
 
     #[test]
-    fn provisional_backend_argv_shapes() {
+    fn codex_argv_is_final_from_issue_10() {
+        let prompt = "Resolve PR #42: CI failures";
+        let args = WorkerBackend::Codex.build_args(prompt, "prloom-pr-42-r1", 1);
         assert_eq!(
-            WorkerBackend::Codex.build_args("p", "t", 1),
-            vec!["exec", "--sandbox", "workspace-write", "--json", "p"]
+            args,
+            vec![
+                "exec",
+                "--ephemeral",
+                "--sandbox",
+                "workspace-write",
+                "--json",
+                prompt
+            ]
         );
+        // Deliberate per #10 (spike outcomes recorded on the
+        // issue): `--full-auto` is unsupported upstream;
+        // `danger-full-access` is reserved for isolated
+        // CI/container environments; agent network and
+        // persisted project trust stay off; the worktree is a
+        // git repository so no repo-check skip is needed.
+        for forbidden in [
+            "--full-auto",
+            "danger-full-access",
+            "--skip-git-repo-check",
+            "--trust",
+            "sandbox_workspace_write.network_access=true",
+        ] {
+            assert!(
+                !args.iter().any(|a| a == forbidden),
+                "{forbidden} must never appear in Codex argv: {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn provisional_backend_argv_shapes() {
         assert_eq!(
             WorkerBackend::Copilot.build_args("p", "t", 1),
             vec![
