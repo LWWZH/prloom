@@ -18,3 +18,7 @@ updates:
       interval: "weekly"
       day: "monday"
     open-pull-requests-limit: 5
+    ignore:
+      # The @1.88 ref pins the MSRV toolchain in ci.yml; it is not an
+      # action version to bump. (@stable tracks latest by itself.)
+      - dependency-name: "dtolnay/rust-toolchain"
