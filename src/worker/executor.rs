@@ -36,7 +36,12 @@ pub enum WorkerEvent {
     /// Background deletion of a finished worker's worktree directory
     /// completed (or failed). Sent after `Finished` so the TUI can
     /// retire its "deleting…" worktree row without delaying settlement.
-    WorktreeDeleted { path: PathBuf, ok: bool },
+    /// `error` is `Some` when unregistration and/or directory
+    /// deletion failed, carrying the underlying OS/git error text.
+    WorktreeDeleted {
+        path: PathBuf,
+        error: Option<String>,
+    },
     Finished {
         worker_id: String,
         pr_number: u64,
@@ -86,25 +91,37 @@ fn worker_timed_out(elapsed: Duration) -> bool {
 /// filesystem deletion of tens of thousands of files. The background
 /// task reports completion via `WorktreeDeleted` so the TUI's
 /// worktree pane can retire its "deleting…" row (or flag the leftover
-/// orphan when deletion fails).
+/// orphan when deletion fails). Failures are reported with their
+/// underlying error text, not collapsed to a boolean: a bare
+/// "deletion failed" WARN is undiagnosable (live-verified).
 async fn cleanup_async(
     runner: &dyn CommandRunner,
     repo_root: &Path,
     dest: &Path,
     events: UnboundedSender<WorkerEvent>,
 ) {
-    worktree::unregister_worktree(runner, repo_root, dest).await;
+    let unregister_error = match worktree::unregister_worktree(runner, repo_root, dest).await {
+        Ok(()) => None,
+        Err(e) => Some(format!("unregistration failed: {e}")),
+    };
     let dest = dest.to_path_buf();
     tokio::spawn(async move {
-        let ok = matches!(
-            tokio::task::spawn_blocking({
-                let dest = dest.clone();
-                move || worktree::delete_worktree_dir(&dest)
-            })
-            .await,
-            Ok(Ok(()))
-        );
-        let _ = events.send(WorkerEvent::WorktreeDeleted { path: dest, ok });
+        let delete_error = match tokio::task::spawn_blocking({
+            let dest = dest.clone();
+            move || worktree::delete_worktree_dir(&dest)
+        })
+        .await
+        {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(format!("directory deletion failed: {e}")),
+            Err(e) => Some(format!("directory deletion task failed: {e}")),
+        };
+        let error = match (unregister_error, delete_error) {
+            (None, None) => None,
+            (Some(e), None) | (None, Some(e)) => Some(e),
+            (Some(u), Some(d)) => Some(format!("{u}; {d}")),
+        };
+        let _ = events.send(WorkerEvent::WorktreeDeleted { path: dest, error });
     });
 }
 

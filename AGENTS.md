@@ -77,11 +77,17 @@ by the app; missing deps still start the TUI (banner + Logs) so the problem is i
   a complete checkout). Prloom git mutations pass `-c core.hooksPath=<empty dir>`
   (`no_hooks_args`, `git/worktree.rs`) and verify HEAD (with `FETCH_HEAD` fallback) instead of
   trusting exit codes. The worker agent's own commits still run repo hooks.
-- **Worktree deletion is slow/locking:** interrupted adds stay `locked` ("initializing"),
-  needing `remove -f -f`; `node_modules` trees exceed MAX_PATH (verbatim `\\?\` deletion).
-  Unregister synchronously, delete in `spawn_blocking` background (`logs/cleanup.log`;
-  `WorktreeDeleted` after `Finished`). Scan matching uses `Path` equality (git emits `C:/…`,
-  Prloom `C:\…`, equal as paths) — don't string-compare.
+- **Worktree deletion is slow/locking:** interrupted adds stay `locked` ("initializing");
+  `node_modules` trees exceed MAX_PATH (verbatim `\\?\` deletion), and pnpm files are often
+  read-only or transiently locked by AV (delete retries with backoff + readonly-clearing).
+  Unregister is registration-only and fast: delete the `.git/worktrees/<id>` admin dir (via
+  the dest `.git` gitfile, else scan admin `gitdir` files) + `git worktree prune --expire now`
+  — never `git worktree remove`, which deletes the tree inline and was killed at its 60s
+  runner timeout mid-delete (live-verified ~60s stall before `Finished`, then background
+  delete failing on the remains; the error was also collapsed to a bool and lost). Delete
+  the tree in retried `spawn_blocking` background (`logs/cleanup.log`;
+  `WorktreeDeleted { error }` after `Finished`). Scan matching uses `Path` equality (git
+  emits `C:/…`, Prloom `C:\…`, equal as paths) — don't string-compare.
 - **Round counting:** only an actual OpenCode spawn counts (`RoundStarted` →
   `record_round_started`). Worktree/spawn failures are uncounted `InfraFailed` (no dedup
   suppression); crash/no-change/cancel/push-reject suppress same-signature auto-redispatch.

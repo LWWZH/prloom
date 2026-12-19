@@ -13,7 +13,7 @@ use chrono::{DateTime, Utc};
 use crossterm::event::{Event as CrosstermEvent, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
@@ -223,13 +223,26 @@ pub struct WorktreeRow {
     pub kind: WorktreeKind,
 }
 
+/// Append one line to `cleanup.log`, creating its directory if
+/// needed. Best-effort: logging must never fail the operation it
+/// describes.
+fn append_cleanup_log(cleanup_log: &Path, line: &str) {
+    use std::io::Write as _;
+    let _ = std::fs::create_dir_all(cleanup_log.parent().unwrap_or(cleanup_log));
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(cleanup_log)
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
 /// Delete a worktree directory tree (long-path aware, via the git
 /// helper) and append the result to `cleanup.log`. Shared by startup
 /// recovery and the interactive cleanup task; never call inline on
 /// the draw loop — use `spawn_blocking` or a spawned task.
 async fn delete_worktree_dir_logged(dest: PathBuf, cleanup_log: PathBuf) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let _ = std::fs::create_dir_all(cleanup_log.parent().unwrap_or(&cleanup_log));
     let display = dest.display().to_string();
     let res =
         tokio::task::spawn_blocking(move || crate::git::worktree::delete_worktree_dir(&dest)).await;
@@ -241,13 +254,7 @@ async fn delete_worktree_dir_logged(dest: PathBuf, cleanup_log: PathBuf) -> std:
             Err(std::io::Error::other(e.to_string())),
         ),
     };
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&cleanup_log)
-    {
-        let _ = writeln!(f, "{line}");
-    }
+    append_cleanup_log(&cleanup_log, &line);
     out
 }
 
@@ -870,19 +877,32 @@ impl App {
                                         // background and is recorded in
                                         // logs/cleanup.log — startup must
                                         // never block on filesystem deletion.
-                                        crate::git::worktree::unregister_worktree(
+                                        match crate::git::worktree::unregister_worktree(
                                             self.runner.as_ref(),
                                             &repo_root,
                                             &p,
                                         )
-                                        .await;
-                                        self.log_info(
-                                            rec.pr_number.into(),
-                                            format!(
-                                                "unregistered orphan worktree {}; directory deletion scheduled in background",
-                                                p.display()
-                                            ),
-                                        );
+                                        .await
+                                        {
+                                            Ok(()) => {
+                                                self.log_info(
+                                                    rec.pr_number.into(),
+                                                    format!(
+                                                        "unregistered orphan worktree {}; directory deletion scheduled in background",
+                                                        p.display()
+                                                    ),
+                                                );
+                                            }
+                                            Err(e) => {
+                                                self.log_warn(
+                                                    rec.pr_number.into(),
+                                                    format!(
+                                                        "failed to unregister orphan worktree {}: {e}; directory deletion scheduled in background",
+                                                        p.display()
+                                                    ),
+                                                );
+                                            }
+                                        }
                                         let cleanup_log =
                                             self.storage.logs_dir().join("cleanup.log");
                                         let dest = p.clone();
@@ -1108,12 +1128,32 @@ impl App {
             let mut failed = 0usize;
             for p in candidates {
                 let present = p.exists();
-                crate::git::worktree::unregister_worktree(runner.as_ref(), &repo_root, &p).await;
+                let unregister_result =
+                    crate::git::worktree::unregister_worktree(runner.as_ref(), &repo_root, &p)
+                        .await;
                 if !present {
                     // Registered-but-missing: unregister+prune is the
                     // whole job; there is no directory to delete.
-                    pruned += 1;
+                    match unregister_result {
+                        Ok(()) => pruned += 1,
+                        Err(e) => {
+                            append_cleanup_log(
+                                &cleanup_log,
+                                &format!("FAILED unregistering worktree {}: {e}", p.display()),
+                            );
+                            failed += 1;
+                        }
+                    }
                     continue;
+                }
+                if let Err(e) = unregister_result {
+                    // The directory deletion below still runs (and is
+                    // logged); a leftover registration for the missing
+                    // directory is pruned by the next scan/cleanup.
+                    append_cleanup_log(
+                        &cleanup_log,
+                        &format!("FAILED unregistering worktree {}: {e}", p.display()),
+                    );
                 }
                 match delete_worktree_dir_logged(p, cleanup_log.clone()).await {
                     Ok(()) => deleted += 1,
@@ -1582,16 +1622,29 @@ impl App {
                 self.status_message = Some(format!("PR #{pr_number}: {}", outcome.stop_reason()));
                 self.save_state();
             }
-            WorkerEvent::WorktreeDeleted { path, ok } => {
+            WorkerEvent::WorktreeDeleted { path, error } => {
                 self.pending_deletes.remove(&path);
-                if !ok {
-                    self.log_warn(
-                        None,
-                        format!(
-                            "background deletion failed for {}; orphan remains (press C to clean)",
-                            path.display()
-                        ),
-                    );
+                let cleanup_log = self.storage.logs_dir().join("cleanup.log");
+                match error {
+                    None => {
+                        append_cleanup_log(
+                            &cleanup_log,
+                            &format!("deleted worktree {}", path.display()),
+                        );
+                    }
+                    Some(e) => {
+                        append_cleanup_log(
+                            &cleanup_log,
+                            &format!("FAILED deleting worktree {}: {e}", path.display()),
+                        );
+                        self.log_warn(
+                            None,
+                            format!(
+                                "background deletion failed for {}: {e}; orphan remains (press C to clean)",
+                                path.display()
+                            ),
+                        );
+                    }
                 }
             }
             WorkerEvent::Log { pr, warn, message } => {

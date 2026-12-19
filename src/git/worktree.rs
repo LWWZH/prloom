@@ -1,6 +1,7 @@
 use crate::command::{CommandRunner, CommandSpec};
 use crate::error::{PrloomError, Result};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 fn spec(program: &str, args: Vec<String>, cwd: Option<PathBuf>, timeout: u64) -> CommandSpec {
     let mut s = CommandSpec::new(program, args).with_timeout(timeout);
@@ -142,38 +143,129 @@ pub async fn create_worktree(
     Ok(())
 }
 
-/// Quick git-side cleanup only: unregister the worktree and prune.
-/// Directory deletion is deliberately separate (see
-/// [`delete_worktree_dir`]) because removing tens of thousands of
-/// files (agent-installed `node_modules`) can take minutes — doing
-/// it inline during startup recovery made the TUI present as a
-/// minutes-long black screen (live-verified).
-pub async fn unregister_worktree(runner: &dyn CommandRunner, repo_root: &Path, dest: &Path) {
-    // Double --force: an interrupted `worktree add` leaves the new
-    // worktree locked with reason "initializing", which a single
-    // --force refuses to remove (live-verified).
-    let _ = runner
+/// Resolve a possibly-relative git path against `base`.
+fn resolve_against(base: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    }
+}
+
+/// The git common dir for `repo_root` (`<repo>/.git` in the usual
+/// layout), via `git rev-parse --git-common-dir`. Falls back to
+/// `<repo>/.git` when git cannot answer — the caller's prune still
+/// runs, and a miss here only means the admin scan below finds
+/// nothing (prune is the safety net for stale registrations).
+async fn git_common_dir(runner: &dyn CommandRunner, repo_root: &Path) -> PathBuf {
+    let fallback = repo_root.join(".git");
+    let out = runner
         .execute(&spec(
             "git",
-            vec![
-                "worktree".into(),
-                "remove".into(),
-                "--force".into(),
-                "--force".into(),
-                dest.to_string_lossy().into_owned(),
-            ],
-            Some(repo_root.to_path_buf()),
-            60,
-        ))
-        .await;
-    let _ = runner
-        .execute(&spec(
-            "git",
-            vec!["worktree".into(), "prune".into()],
+            vec!["rev-parse".into(), "--git-common-dir".into()],
             Some(repo_root.to_path_buf()),
             30,
         ))
         .await;
+    match out {
+        Ok(out) if out.success() && !out.stdout.trim().is_empty() => {
+            resolve_against(repo_root, Path::new(out.stdout.trim()))
+        }
+        _ => fallback,
+    }
+}
+
+/// Locate the registration (admin) directory for the linked worktree
+/// at `dest` — the small directory under `<common-dir>/worktrees/`
+/// holding its HEAD/index/gitdir files. Primary source is the
+/// worktree's own `.git` gitfile; the fallback scans admin `gitdir`
+/// files, which catches partially-deleted worktrees whose gitfile
+/// is already gone. Returns `None` for the main worktree (its `.git`
+/// is a directory, not a gitfile) and for unknown paths.
+fn admin_dir_for(dest: &Path, common_dir: &Path) -> Option<PathBuf> {
+    if let Ok(contents) = std::fs::read_to_string(dest.join(".git")) {
+        if let Some(target) = contents.trim().strip_prefix("gitdir:") {
+            let target = target.trim();
+            if !target.is_empty() {
+                let admin = resolve_against(dest, Path::new(target));
+                if admin.is_dir() {
+                    return Some(admin);
+                }
+            }
+        }
+    }
+    let entries = std::fs::read_dir(common_dir.join("worktrees")).ok()?;
+    for entry in entries.flatten() {
+        let admin = entry.path();
+        let Ok(contents) = std::fs::read_to_string(admin.join("gitdir")) else {
+            continue;
+        };
+        // The gitdir file names the worktree's `.git` file:
+        // `<dest>/.git`. Its parent is the worktree path itself.
+        // Path equality absorbs git's forward-slash spelling on
+        // Windows (see `windows_paths_match_across_separators`).
+        let gitfile = PathBuf::from(contents.trim());
+        if gitfile == dest.join(".git") || gitfile.parent() == Some(dest) {
+            return Some(admin);
+        }
+    }
+    None
+}
+
+/// Quick git-side cleanup only: drop the worktree's registration and
+/// prune, without touching its directory tree. Directory deletion
+/// is deliberately separate (see [`delete_worktree_dir`]) because
+/// removing tens of thousands of files (agent-installed
+/// `node_modules`) can take minutes — doing it inline during
+/// startup recovery made the TUI present as a minutes-long black
+/// screen (live-verified).
+///
+/// Registration removal must NOT go through `git worktree remove`:
+/// that command deletes the tree itself, so on a `node_modules`
+/// tree it ran past the runner's 60s timeout and was killed
+/// mid-deletion (live-verified: ~60s stall before `Finished`, then
+/// the background delete failing on the still-locked remains).
+/// Deleting the small admin directory directly — including for
+/// `locked`/`initializing` registrations an interrupted `worktree
+/// add` leaves behind — plus `prune --expire now` is fast and
+/// leaves the slow tree deletion entirely to
+/// [`delete_worktree_dir`].
+pub async fn unregister_worktree(
+    runner: &dyn CommandRunner,
+    repo_root: &Path,
+    dest: &Path,
+) -> Result<()> {
+    let common_dir = git_common_dir(runner, repo_root).await;
+    if let Some(admin) = admin_dir_for(dest, &common_dir) {
+        remove_dir_all_long(&admin).map_err(|e| {
+            PrloomError::WorktreeCleanupFailed(format!(
+                "remove worktree registration {}: {e}",
+                admin.display()
+            ))
+        })?;
+    }
+    // Prune sweeps any stale registration we could not locate
+    // above (e.g. both the gitfile and the admin scan missed).
+    // `--expire now` also clears locked registrations; a
+    // still-existing directory whose admin we just removed is
+    // untouched (prune only walks admin entries that remain).
+    run_ok(
+        runner,
+        &spec(
+            "git",
+            vec![
+                "worktree".into(),
+                "prune".into(),
+                "--expire".into(),
+                "now".into(),
+            ],
+            Some(repo_root.to_path_buf()),
+            30,
+        ),
+        |m| PrloomError::WorktreeCleanupFailed(format!("git worktree prune: {m}")),
+    )
+    .await?;
+    Ok(())
 }
 
 /// One entry from `git worktree list --porcelain`.
@@ -226,11 +318,58 @@ pub async fn list_worktrees(
 
 /// Blocking directory deletion for a worktree tree. Call via
 /// `tokio::task::spawn_blocking`, never inline on an async path.
+///
+/// Retries with backoff: on Windows a just-finished worker's tree
+/// routinely fails the first attempt on transient locks (antivirus
+/// scanning freshly-deleted files, dying child processes still
+/// releasing handles — `os error 32`/`5`, live-verified in
+/// `logs/cleanup.log`). Between attempts, read-only attributes are
+/// cleared (pnpm's store files are read-only) so the next pass can
+/// remove them. A missing directory is success.
 pub fn delete_worktree_dir(dest: &Path) -> std::io::Result<()> {
-    if dest.exists() {
-        remove_dir_all_long(dest)
-    } else {
-        Ok(())
+    if !dest.exists() {
+        return Ok(());
+    }
+    const DELAYS: [Duration; 4] = [
+        Duration::from_millis(250),
+        Duration::from_millis(500),
+        Duration::from_secs(1),
+        Duration::from_secs(2),
+    ];
+    let mut delays = DELAYS.into_iter();
+    let last_err = loop {
+        if !dest.exists() {
+            return Ok(());
+        }
+        match remove_dir_all_long(dest) {
+            Ok(()) => return Ok(()),
+            Err(e) => match delays.next() {
+                Some(delay) => {
+                    clear_readonly(dest);
+                    std::thread::sleep(delay);
+                }
+                None => break e,
+            },
+        }
+    };
+    Err(last_err)
+}
+
+/// Windows verbatim (`\\?\`) spelling of `path`, for trees whose
+/// deep paths exceed MAX_PATH=260; unchanged elsewhere.
+fn verbatim_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let display = path.display().to_string();
+        if display.starts_with(r"\\?\") {
+            path.to_path_buf()
+        } else {
+            PathBuf::from(format!(r"\\?\{}", display))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
     }
 }
 
@@ -240,22 +379,79 @@ pub fn delete_worktree_dir(dest: &Path) -> std::io::Result<()> {
 fn remove_dir_all_long(path: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
-        let verbatim = PathBuf::from(format!(r"\\?\{}", path.display()));
+        let verbatim = verbatim_path(path);
         match std::fs::remove_dir_all(&verbatim) {
             Ok(()) => Ok(()),
             Err(e) => {
-                // Fall through to the plain attempt before giving up.
-                let plain = std::fs::remove_dir_all(path);
-                if plain.is_ok() {
-                    return Ok(());
+                // Fall through to the plain attempt before giving up,
+                // and report both errors if it also fails (the two
+                // spellings fail for different reasons: MAX_PATH vs
+                // plain access/lock errors).
+                match std::fs::remove_dir_all(path) {
+                    Ok(()) => Ok(()),
+                    Err(plain) => Err(std::io::Error::other(format!(
+                        "{e} (verbatim); {plain} (plain)"
+                    ))),
                 }
-                Err(e)
             }
         }
     }
     #[cfg(not(windows))]
     {
         std::fs::remove_dir_all(path)
+    }
+}
+
+/// Best-effort: clear read-only attributes throughout the tree so a
+/// deletion retry can remove read-only files (Windows pnpm store
+/// files are commonly read-only; Unix needs write permission on
+/// directories). Symlinks/junctions are not followed, so cyclic
+/// `node_modules` links cannot loop the walk. Errors are ignored —
+/// the next `remove_dir_all` attempt reports the real failure.
+// The `set_readonly(false)` call is in a Windows-only branch
+// (clearing our own worktree files so they can be deleted); the
+// lint evaluates the Unix semantics of the cross-platform API.
+#[allow(clippy::permissions_set_readonly_false)]
+fn clear_readonly(root: &Path) {
+    let mut stack = vec![verbatim_path(root)];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                stack.push(path.clone());
+            }
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            #[cfg(windows)]
+            if metadata.permissions().readonly() {
+                let mut perms = metadata.permissions();
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(&path, perms);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = metadata.permissions().mode();
+                let needs_write = if file_type.is_dir() {
+                    mode & 0o300 != 0o300
+                } else {
+                    mode & 0o200 == 0
+                };
+                if needs_write {
+                    let _ = std::fs::set_permissions(
+                        &path,
+                        std::fs::Permissions::from_mode(mode | 0o700),
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -414,6 +610,115 @@ mod tests {
         assert_eq!(git_path, our_path);
         assert!(git_path.starts_with(Path::new(r"C:\data\worktrees")));
         assert!(our_path.starts_with(Path::new("C:/data/worktrees")));
+    }
+
+    #[tokio::test]
+    async fn unregister_prunes_registration_instead_of_removing_tree() {
+        let r = FakeRunner::new();
+        let dest = Path::new("/data/worktrees/pr1-w1");
+        unregister_worktree(&r, Path::new("/repo"), dest)
+            .await
+            .unwrap();
+        let calls = r.calls.lock().unwrap();
+        assert!(
+            calls.iter().any(|c| c.args
+                == vec![
+                    "worktree".to_string(),
+                    "prune".to_string(),
+                    "--expire".to_string(),
+                    "now".to_string()
+                ]),
+            "expected git worktree prune --expire now, got {:?}",
+            calls.iter().map(|c| &c.args).collect::<Vec<_>>()
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.args.len() >= 2 && c.args[0] == "worktree" && c.args[1] == "remove"),
+            "git worktree remove deletes the tree inline and must not be used to unregister"
+        );
+    }
+
+    #[tokio::test]
+    async fn unregister_removes_admin_dir_but_leaves_tree_for_background_delete() {
+        let base = tempfile::tempdir().unwrap();
+        let repo = base.path().join("repo");
+        let admin = repo.join(".git").join("worktrees").join("pr1-w1");
+        let dest = base.path().join("worktrees").join("pr1-w1");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(admin.join("HEAD"), "ref: refs/heads/x\n").unwrap();
+        std::fs::write(dest.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        std::fs::write(dest.join("file.txt"), "work in progress").unwrap();
+
+        let r = FakeRunner::new();
+        unregister_worktree(&r, &repo, &dest).await.unwrap();
+
+        assert!(!admin.exists(), "registration admin dir must be gone");
+        assert!(
+            dest.join("file.txt").exists(),
+            "the worktree tree itself is deleted separately in the background"
+        );
+    }
+
+    #[test]
+    fn admin_dir_for_follows_relative_gitfile() {
+        let base = tempfile::tempdir().unwrap();
+        let admin = base.path().join("admin-rel");
+        let dest = base.path().join("dest");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join(".git"), "gitdir: ../admin-rel\n").unwrap();
+        let found = admin_dir_for(&dest, &base.path().join(".git")).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(&found).unwrap(),
+            std::fs::canonicalize(&admin).unwrap()
+        );
+    }
+
+    #[test]
+    fn admin_dir_for_scans_gitdir_files_when_gitfile_gone() {
+        let base = tempfile::tempdir().unwrap();
+        let common = base.path().join(".git");
+        let admin = common.join("worktrees").join("pr1-w1");
+        let dest = base.path().join("worktrees").join("pr1-w1");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        // Git spells the path with forward slashes on Windows.
+        let gitfile = format!("{}/.git\n", dest.display().to_string().replace('\\', "/"));
+        std::fs::write(admin.join("gitdir"), gitfile).unwrap();
+        assert_eq!(admin_dir_for(&dest, &common), Some(admin));
+    }
+
+    #[test]
+    fn admin_dir_for_main_worktree_is_none() {
+        let base = tempfile::tempdir().unwrap();
+        // A main worktree's `.git` is a directory, not a gitfile:
+        // it must never be mistaken for (or deleted as) a linked
+        // worktree registration.
+        std::fs::create_dir_all(base.path().join(".git")).unwrap();
+        assert_eq!(admin_dir_for(base.path(), &base.path().join(".git")), None);
+    }
+
+    #[test]
+    fn delete_worktree_dir_removes_readonly_tree() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("wt");
+        let sub = root.join("node_modules").join("pkg");
+        std::fs::create_dir_all(&sub).unwrap();
+        let file = sub.join("index.js");
+        std::fs::write(&file, "x").unwrap();
+        let mut perms = std::fs::metadata(&file).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&file, perms).unwrap();
+        delete_worktree_dir(&root).unwrap();
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn delete_worktree_dir_missing_is_ok() {
+        let base = tempfile::tempdir().unwrap();
+        delete_worktree_dir(&base.path().join("gone")).unwrap();
     }
 
     #[tokio::test]
