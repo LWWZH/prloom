@@ -274,4 +274,4 @@ restored on exit and via a panic hook.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+Licensed under the [MIT License](LICENSE). Copyright (c) 2026 LWWZH.
