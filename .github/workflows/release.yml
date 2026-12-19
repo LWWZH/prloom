@@ -1,8 +1,13 @@
 name: Release
 
 # Tagging vX.Y.Z (matching Cargo.toml's version) builds release binaries
-# for Linux/Windows/macOS and publishes them as a GitHub Release with
-# auto-generated release notes.
+# for Linux/Windows/macOS and publishes them as a GitHub Release.
+# Release notes are generated automatically from the commits since the
+# previous tag (grouped by conventional-commit prefix in the release
+# job), so every tagged release gets notes even when changes landed as
+# direct commits rather than merged PRs — GitHub's native auto-notes
+# only cover merged PRs and came out empty for v0.1.0. Releases created
+# by hand instead use the native configuration in .github/release.yml.
 on:
   push:
     tags: ["v*.*.*"]
@@ -88,6 +93,87 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout (full history for release notes)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # Native `generate_release_notes` only summarises merged PRs, so
+      # direct-to-main commits (the bulk of this repo's history) would
+      # be missing. Generate the notes from the commit log instead:
+      # subjects are grouped by conventional prefix (feat:/fix:/…) and
+      # the prefix is dropped, leaving e.g. "* bump actions/checkout
+      # from 4 to 7 (#7)" under Dependencies. Non-conventional subjects
+      # are kept whole under Other Changes.
+      - name: Generate release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          notes="${GITHUB_WORKSPACE}/release-notes.md"
+
+          # Previous tag reachable from this tag's parent; empty on the
+          # first release, where the notes cover the full history.
+          prev="$(git describe --tags --abbrev=0 "${tag}^" 2>/dev/null || true)"
+          if [ -n "${prev}" ]; then
+            range="${prev}..${tag}"
+          else
+            range="${tag}"
+          fi
+
+          {
+            echo "## What's Changed"
+            echo
+            git log --no-merges --reverse --format=%s "${range}" | awk '
+              {
+                text = $0
+                base = ""
+                scope = ""
+                if (match($0, /^[A-Za-z]+(\([^)]*\))?!?:/)) {
+                  head = substr($0, 1, RLENGTH - 1)
+                  rest = substr($0, RLENGTH + 1)
+                  sub(/^ /, "", rest)
+                  sub(/!$/, "", head)
+                  if (match(head, /\([^)]*\)/)) {
+                    scope = substr(head, RSTART + 1, RLENGTH - 2)
+                    sub(/\([^)]*\)/, "", head)
+                  }
+                  b = tolower(head)
+                  if (b == "feat" || b == "fix" || b == "perf" || b == "refactor" || \
+                      b == "docs" || b == "test" || b == "tests" || b == "chore" || \
+                      b == "ci" || b == "build" || b == "deps" || b == "style" || b == "revert") {
+                    base = b
+                    if (rest != "") text = rest
+                  }
+                }
+                if (base == "feat") cat = "Features"
+                else if (base == "fix") cat = "Bug Fixes"
+                else if (base == "perf") cat = "Performance"
+                else if (base == "refactor") cat = "Refactoring"
+                else if (base == "docs") cat = "Documentation"
+                else if (base == "test" || base == "tests") cat = "Tests"
+                else if (base == "ci" || base == "build") cat = "CI & Build"
+                else if (base == "deps" || (base == "chore" && scope == "deps")) cat = "Dependencies"
+                else if (base == "chore") cat = "Chores"
+                else cat = "Other Changes"
+                buf[cat] = buf[cat] "* " text "\n"
+              }
+              END {
+                split("Features|Bug Fixes|Performance|Refactoring|Documentation|Tests|CI & Build|Dependencies|Chores|Other Changes", order, "|")
+                for (i = 1; i <= 10; i++) {
+                  c = order[i]
+                  if (c in buf) printf "### %s\n%s\n", c, buf[c]
+                }
+              }
+            '
+            if [ -n "${prev}" ]; then
+              echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${prev}...${tag}"
+            else
+              echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/commits/${tag}"
+            fi
+          } > "${notes}"
+          cat "${notes}"
+
       - name: Download all artifacts
         uses: actions/download-artifact@v8
         with:
@@ -97,6 +183,8 @@ jobs:
       - name: Create release
         uses: softprops/action-gh-release@v3
         with:
-          generate_release_notes: true
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          body_path: ${{ github.workspace }}/release-notes.md
           fail_on_unmatched_files: true
           files: dist/*

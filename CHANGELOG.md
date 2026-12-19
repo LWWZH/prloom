@@ -17,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Dependabot no longer proposes bumping the pinned Rust toolchain
   (`dtolnay/rust-toolchain@<version>` in CI is a Rust version, not an
   action release).
+- Tagged releases now always include auto-generated release notes,
+  grouped by conventional-commit prefix since the previous tag.
+  Previously the release body was only a "Full Changelog" link when
+  changes had landed as direct commits instead of merged PRs (as on
+  v0.1.0), since GitHub's native notes only summarise merged PRs.
 
 ## [0.1.0] - 2026-12-19
 

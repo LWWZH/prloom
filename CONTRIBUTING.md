@@ -80,6 +80,9 @@ Run the same commands locally before opening a PR.
 
 - Branch from `main`, keep commits focused, and use short imperative
   subjects (a prefix like `fix:`, `feat:`, or `docs:` is welcome).
+  Tag-release notes are generated from commit subjects since the
+  previous tag and grouped by that prefix (`feat:` → Features, `fix:`
+  → Bug Fixes, `chore(deps):` → Dependencies, …), so keep it.
 - Fill in the PR template: what changed, how you tested it, and any
   state-schema or rust-version impact.
 - Make sure `cargo fmt --check`, `cargo clippy --all-targets`, and

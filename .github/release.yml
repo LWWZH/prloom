@@ -1,0 +1,28 @@
+# Configuration for GitHub's auto-generated release notes
+# (Release page > "Generate release notes", `gh release create
+# --generate-notes`, and the generate-notes API).
+#
+# Categories match merged-PR labels. PRs without a categorised label fall
+# back to "Other Changes". The tagged-release workflow
+# (.github/workflows/release.yml) generates its notes from the commit log
+# instead, so direct-to-main commits are covered too; this file governs
+# releases created by hand.
+changelog:
+  categories:
+    - title: Features
+      labels:
+        - enhancement
+    - title: Bug Fixes
+      labels:
+        - bug
+    - title: Documentation
+      labels:
+        - documentation
+    - title: Dependencies
+      labels:
+        - dependencies
+        - github_actions
+        - rust
+    - title: Other Changes
+      labels:
+        - "*"
