@@ -26,7 +26,7 @@ jobs:
             target: x86_64-pc-windows-msvc
             artifact: prloom-x86_64-pc-windows-msvc
             bin: prloom.exe
-          - os: macos-14 # Arm64 runner
+          - os: macos-latest # Arm64 runner (macos-14 label retired)
             target: aarch64-apple-darwin
             artifact: prloom-aarch64-apple-darwin
             bin: prloom
