@@ -4,13 +4,11 @@
 //! for every backend; only the program and argv differ.
 //!
 //! OpenCode's argv is byte-identical to the historical spawn and
-//! Claude Code's and Codex's were finalised in #9 and #10
-//! respectively (see their `build_args` arms). The Copilot shape
-//! (#11) remains provisional pending its spike; the per-backend
-//! tests here pin every shape so amendments are deliberate,
-//! reviewed changes. Only OpenCode is live-verified today
-//! (Claude Code's and Codex's live QA rows are tracked in #12):
-//! selecting Copilot before its issue lands is best-effort.
+//! Claude Code's, Codex's, and Copilot CLI's were finalised in
+//! #9, #10, and #11 respectively (see their `build_args` arms);
+//! the per-backend tests here pin every shape so amendments are
+//! deliberate, reviewed changes. Only OpenCode is live-verified
+//! today (the other backends' live QA rows are tracked in #12).
 //! Windows `.cmd`-shim installs of any backend only receive a
 //! whitespace-flattened prompt (see the executor).
 
@@ -163,8 +161,10 @@ impl WorkerBackend {
         Self::ALL.iter().copied().find(|b| b.program() == program)
     }
 
-    /// Version-probe arguments (single `--version` for every backend;
-    /// Copilot's probe is confirmed in #11).
+    /// Version-probe arguments (single `--version` for every
+    /// backend; Copilot also documents a `version` subcommand, but
+    /// `--version` is a documented global flag and the probe only
+    /// needs exit-success — see the #11 spike).
     pub fn version_args(&self) -> Vec<String> {
         vec!["--version".to_string()]
     }
@@ -244,9 +244,28 @@ impl WorkerBackend {
                 "--json".into(),
                 prompt.to_string(),
             ],
-            // Provisional per #11, whose spike finalises the flag
-            // set (including the autopilot-continuation budget,
-            // pinned here as a constant until then).
+            // Final per #11 (spike outcomes recorded on the
+            // issue): programmatic `-p` with `--autopilot`
+            // continuation, `--no-ask-user`, and `--yolo`
+            // full-autonomy parity with OpenCode's `--auto`;
+            // JSONL on stdout feeds the tail/log pumps and is
+            // never parsed (the remote head SHA is the verdict).
+            // The continuation budget is pinned at 10 (upstream's
+            // programmatic example) because the docs conflict on
+            // the default. `--disable-builtin-mcps` stops the
+            // auto-configured built-in GitHub MCP server — whose
+            // tools could comment/merge/edit as `ONE_PASS_SCOPE`
+            // forbids — for the run, and the `shell(git push)`
+            // deny takes precedence over `--yolo` (Prloom's
+            // fallback push runs outside the agent). Deliberately
+            // no `--trust-folder` (PR-branch hooks, workspace MCP
+            // servers, and plugins stay unloaded in ephemeral
+            // worktrees, as with Codex's no-`--trust` in #10), no
+            // `--assisted-approval` (enterprise policy may
+            // silently disable it, and requests still needing
+            // approval are denied non-interactively, which could
+            // block shell/test tools), and no `--add-dir` (cwd is
+            // the worktree and `--yolo` allows all paths).
             WorkerBackend::Copilot => vec![
                 "-p".into(),
                 prompt.to_string(),
@@ -258,6 +277,9 @@ impl WorkerBackend {
                 "--output-format".into(),
                 "json".into(),
                 "--no-auto-update".into(),
+                "--disable-builtin-mcps".into(),
+                "--deny-tool".into(),
+                "shell(git push)".into(),
             ],
         }
     }
@@ -340,12 +362,14 @@ mod tests {
     }
 
     #[test]
-    fn provisional_backend_argv_shapes() {
+    fn copilot_argv_is_final_from_issue_11() {
+        let prompt = "Resolve PR #42: CI failures";
+        let args = WorkerBackend::Copilot.build_args(prompt, "prloom-pr-42-r1", 1);
         assert_eq!(
-            WorkerBackend::Copilot.build_args("p", "t", 1),
+            args,
             vec![
                 "-p",
-                "p",
+                prompt,
                 "--autopilot",
                 "--yolo",
                 "--no-ask-user",
@@ -353,9 +377,25 @@ mod tests {
                 "10",
                 "--output-format",
                 "json",
-                "--no-auto-update"
+                "--no-auto-update",
+                "--disable-builtin-mcps",
+                "--deny-tool",
+                "shell(git push)"
             ]
         );
+        // Deliberate per #11 (spike recorded on the issue):
+        // `--assisted-approval` is rejected for v1 (enterprise
+        // policy may disable it with only a stderr warning, and
+        // approval-needing requests are denied in non-interactive
+        // runs); `--trust-folder` stays off so PR-branch hooks
+        // and workspace MCP/plugins never load in ephemeral
+        // worktrees.
+        for forbidden in ["--assisted-approval", "--trust-folder"] {
+            assert!(
+                !args.iter().any(|a| a == forbidden),
+                "{forbidden} must never appear in Copilot argv: {args:?}"
+            );
+        }
     }
 
     #[test]

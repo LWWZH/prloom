@@ -1584,7 +1584,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
             "Worker backend",
             s.worker_backend.label().to_string(),
             value,
-            "←→ cycle; Copilot provisional",
+            "←→ cycle",
         ),
     ];
     let items: Vec<ListItem> = rows.into_iter().map(ListItem::new).collect();
@@ -2094,7 +2094,7 @@ mod tests {
         );
         // The hint must fit beside even the longest backend label.
         assert!(
-            frame.contains("Copilot provisional)"),
+            frame.contains("←→ cycle"),
             "backend hint clipped at 80 cols:\n{frame}"
         );
         // The selected (missing) backend is verbose in Tools;
