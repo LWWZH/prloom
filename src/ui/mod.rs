@@ -1183,7 +1183,13 @@ fn draw_in_progress(frame: &mut Frame, app: &App, area: Rect) {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| w.log_path.display().to_string());
-        let segs: Vec<(String, Style)> = vec![
+        // Fixed segments come first — including status and duration —
+        // so they are never pushed off the row. The reasons list is
+        // unbounded (one `ci:<check>` key per failed check), so it and
+        // the log name are flex segments: truncated to the remaining
+        // budget (or skipped when almost no room is left) instead of
+        // breaking the row and silently dropping the status after them.
+        let fixed: Vec<(String, Style)> = vec![
             (
                 format!("{}. PR #{}", i + 1, w.pr_number),
                 Style::default().add_modifier(Modifier::BOLD),
@@ -1191,22 +1197,17 @@ fn draw_in_progress(frame: &mut Frame, app: &App, area: Rect) {
             (w.id.clone(), Style::default().fg(Color::DarkGray)),
             (w.source.label().to_string(), Style::default()),
             (format!("round {}", w.round_label), Style::default()),
-            (format!("[{reasons}]"), Style::default().fg(Color::DarkGray)),
             (w.status.label().to_string(), status_style),
             (dur, Style::default()),
+        ];
+        let flex: Vec<(String, Style)> = vec![
+            (format!("[{reasons}]"), Style::default().fg(Color::DarkGray)),
             (
                 format!("log {log_name}"),
                 Style::default().fg(Color::DarkGray),
             ),
         ];
-        let mut spans: Vec<Span<'static>> = Vec::new();
-        for (text, style) in segs {
-            if text_width(&text)
-                > row_w.saturating_sub(spans.iter().map(|s| text_width(&s.content)).sum::<usize>())
-                && !spans.is_empty()
-            {
-                break;
-            }
+        let push_seg = |spans: &mut Vec<Span<'static>>, text: String, style: Style| {
             if !spans.is_empty() {
                 spans.push(Span::styled(
                     " · ".to_string(),
@@ -1214,6 +1215,28 @@ fn draw_in_progress(frame: &mut Frame, app: &App, area: Rect) {
                 ));
             }
             spans.push(Span::styled(text, style));
+        };
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut used = 0usize;
+        for (text, style) in fixed {
+            let sep = if spans.is_empty() { 0 } else { 3 };
+            let avail = row_w.saturating_sub(used + sep);
+            if avail == 0 {
+                break;
+            }
+            let text = truncate(&text, avail);
+            used += sep + text_width(&text);
+            push_seg(&mut spans, text, style);
+        }
+        for (text, style) in flex {
+            let sep = if spans.is_empty() { 0 } else { 3 };
+            let avail = row_w.saturating_sub(used + sep);
+            if avail < 4 {
+                continue;
+            }
+            let text = truncate(&text, avail);
+            used += sep + text_width(&text);
+            push_seg(&mut spans, text, style);
         }
         items.push(ListItem::new(Line::from(spans)));
     }
@@ -1914,6 +1937,79 @@ mod tests {
             frame.contains("PR #7 queued via"),
             "output tail shows the queued placeholder:\n{frame}"
         );
+    }
+
+    #[test]
+    fn in_progress_multiple_workers_show_status_with_long_reasons() {
+        use crate::tracking::engine::DispatchSource;
+        use crate::worker::manager::{WorkerInfo, WorkerStatus};
+        use std::sync::{Arc, Mutex};
+        let mut app = App::new(PathBuf::from("."));
+        app.tab = Tab::InProgress;
+        let worker = |id: &str,
+                      pr_number: u64,
+                      status: WorkerStatus,
+                      round_label: &str,
+                      reasons: Vec<String>| WorkerInfo {
+            id: id.into(),
+            pr_number,
+            source: DispatchSource::Manual,
+            reasons,
+            dispatch_reasons: vec![],
+            dispatch_sha: "abc123".into(),
+            started_at: chrono::Utc::now(),
+            status,
+            worktree_path: PathBuf::from(format!("/data/pr{pr_number}")),
+            log_path: PathBuf::from(format!("/tmp/worker-{id}.log")),
+            tail: Arc::new(Mutex::new(vec![])),
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            round_label: round_label.into(),
+            pid: None,
+        };
+        app.workers.push(worker(
+            "w4-pr27328",
+            27328,
+            WorkerStatus::Running,
+            "E1 R2",
+            vec!["ci:affected-test (1/1)".into(), "ci:general-test".into()],
+        ));
+        // The second worker's reason list is longer than the space
+        // left after its round segment, and it is still preparing its
+        // worktree. Its status must still be shown (regression: the
+        // row used to end at `round r1` with no status at all).
+        app.workers.push(worker(
+            "w5-pr25799",
+            25799,
+            WorkerStatus::PreparingWorktree,
+            "r1",
+            vec![
+                "ci:affected-test (1/1)".into(),
+                "ci:general-test".into(),
+                "ci:build-and-test (windows)".into(),
+                "ci:lint-and-typecheck".into(),
+                "thread:PRRT_kwDOPh9k3s5-example-thread-id".into(),
+                "review:changes_requested".into(),
+            ],
+        ));
+        for (width, height) in [(150u16, 40u16), (80, 24)] {
+            let frame = rendered_frame(&app, width, height);
+            let row_running = frame
+                .lines()
+                .find(|l| l.contains("PR #27328"))
+                .expect("running worker row must render");
+            assert!(
+                row_running.contains("Running"),
+                "first worker row must show its status at {width}x{height}:\n{frame}"
+            );
+            let row_preparing = frame
+                .lines()
+                .find(|l| l.contains("PR #25799"))
+                .expect("preparing worker row must render");
+            assert!(
+                row_preparing.contains("Preparing worktree"),
+                "second worker row must show its status at {width}x{height}:\n{frame}"
+            );
+        }
     }
 
     fn actionable_pr() -> PullRequestSnapshot {
