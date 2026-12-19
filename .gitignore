@@ -1,2 +1,11 @@
-/target
+# Rust build artifacts (Cargo.lock IS committed: this is a binary crate)
+/target/
+**/*.rs.bk
+
+# Prloom per-repository state created when run inside this checkout
 .prloom-data/
+
+# Editor / OS noise
+.vscode/
+.idea/
+.DS_Store

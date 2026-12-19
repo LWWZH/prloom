@@ -2261,7 +2261,7 @@ impl App {
                     // Periodic worktree snapshot refresh (~5s) so the
                     // In Progress pane reflects on-disk reality
                     // without any draw-loop IO.
-                    if self.tick % 25 == 0 && self.repo.is_some() && !self.shutting_down {
+                    if self.tick.is_multiple_of(25) && self.repo.is_some() && !self.shutting_down {
                         self.spawn_worktree_scan(&worktree_tx, false);
                     }
                     // Clamp the unified running+queued selection.
