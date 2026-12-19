@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Dependabot no longer proposes bumping the pinned MSRV toolchain
+  (`dtolnay/rust-toolchain@1.88` in CI is a Rust version, not an action
+  release).
+
 ## [0.1.0] - 2026-12-19
 
 First public release.
