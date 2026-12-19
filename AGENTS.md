@@ -32,8 +32,9 @@ Windows); `tempfile = "3"` (0.3 does not compile here).
   revalidate → worker. Async tasks report via channels; never block
   the draw loop on IO.
 - **Auto-resolve toggle** (`Settings.auto_resolve_enabled`, persisted,
-  default OFF; Dashboard `A` — uppercase avoids Logs' `a` and the
-  filter letters — or Settings row 0): plumbed via `DecideCtx` to
+  default OFF; `A` works on every tab, lowercase `a` is a
+  Dashboard-only alias — Logs' `a` still means "show all logs" — or
+  Settings row 0): plumbed via `DecideCtx` to
   all three `decide()` sites in `app.rs` (refresh, revalidation,
   manual). The gate sits in `decide()`'s Auto branch *after*
   settlement/episode transitions, so OFF still progresses
@@ -45,6 +46,13 @@ Windows); `tempfile = "3"` (0.3 does not compile here).
   `suppress_signature`. Settings rows are coupled across
   `draw_settings` rows, the `adjust_setting` match, and the
   `.min(4)` selection clamp in `app.rs` — change all three together.
+  `r`/`A` are handled globally in `handle_key` before tab dispatch
+  (after the search/modal/prep guards, which answer action keys with
+  a status instead of silently dropping them); all feedback goes
+  through `set_status` (info expires after `STATUS_INFO_TTL`, ⚠
+  persists) and renders in the dedicated status-bar row
+  (`draw_status_bar` in `ui/mod.rs`) — don't stuff it back into the
+  header line, where it was clipped off narrow terminals.
 - `github/client.rs` — all GitHub access via `gh` only (no own auth).
 - `worker/executor.rs` — worktree → `opencode run` → fallback
   commit/push → remote-SHA verdict → outcome event.

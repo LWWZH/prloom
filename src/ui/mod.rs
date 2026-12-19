@@ -143,7 +143,14 @@ pub fn draw(frame: &mut Frame, app: &App) {
     }
 
     let banner = app.banner_visible();
-    let mut constraints = vec![Constraint::Length(3), Constraint::Length(1)];
+    // header / tabs / status bar / [banner] / body / footer. The
+    // status row is always present (1 line, full width) so action
+    // feedback is never clipped behind the header line.
+    let mut constraints = vec![
+        Constraint::Length(3),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ];
     if banner {
         constraints.push(Constraint::Length(4));
     }
@@ -156,9 +163,10 @@ pub fn draw(frame: &mut Frame, app: &App) {
 
     frame.render_widget(header(app), chunks[0]);
     frame.render_widget(tab_bar(app), chunks[1]);
-    let (body_idx, footer_idx) = if banner { (3, 4) } else { (2, 3) };
+    draw_status_bar(frame, app, chunks[2]);
+    let (body_idx, footer_idx) = if banner { (4, 5) } else { (3, 4) };
     if banner {
-        draw_banner(frame, app, chunks[2]);
+        draw_banner(frame, app, chunks[3]);
     }
     match app.tab {
         Tab::Dashboard => draw_dashboard(frame, app, chunks[body_idx]),
@@ -174,6 +182,52 @@ pub fn draw(frame: &mut Frame, app: &App) {
     if app.show_cleanup_confirm {
         draw_cleanup_confirm(frame, app, size);
     }
+}
+
+/// Dedicated 1-line status bar under the tab bar: confirms every
+/// action (queued/refused resolve, AUTO ON↔OFF transition, ignored
+/// keys) at full width so feedback is never clipped off the header
+/// line. ⚠ warnings are yellow/bold; AUTO transitions are
+/// green (→ ON) / yellow (→ OFF); other info is cyan. With no
+/// message it shows a quiet ready hint instead of a blank row.
+fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect) {
+    let width = area.width as usize;
+    let (text, style) = match &app.status_message {
+        Some(msg) if msg.starts_with('⚠') => (
+            msg.clone(),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Some(msg) if msg.starts_with("AUTO:") && msg.contains("→ ON") => (
+            msg.clone(),
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Some(msg) if msg.starts_with("AUTO:") && msg.contains("→ OFF") => (
+            msg.clone(),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Some(msg) => (msg.clone(), Style::default().fg(Color::Cyan)),
+        None => (
+            format!(
+                "Ready · auto {} (A toggles, a on Dashboard) · r resolve · f refresh · ? help",
+                if app.settings.auto_resolve_enabled {
+                    "ON"
+                } else {
+                    "OFF"
+                }
+            ),
+            Style::default().fg(Color::DarkGray),
+        ),
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(truncate(&text, width), style))),
+        area,
+    );
 }
 
 fn header(app: &App) -> Paragraph<'_> {
@@ -260,9 +314,6 @@ fn header(app: &App) -> Paragraph<'_> {
             Style::default().fg(Color::DarkGray),
         ));
     }
-    if let Some(msg) = &app.status_message {
-        line2_spans.push(Span::styled(msg.clone(), Style::default().fg(Color::Cyan)));
-    }
     Paragraph::new(vec![line1, Line::from(line2_spans)]).block(styled_block(""))
 }
 
@@ -302,10 +353,10 @@ fn footer(app: &App) -> Paragraph<'_> {
         "Search: type to filter · Enter/Esc to finish"
     } else {
         match app.tab {
-            Tab::Dashboard => "↑↓ select · Enter detail · r resolve · A auto on/off · f refresh · o open PR · / search · 1-4 tabs · ? help · C cleanup · q quit",
-            Tab::InProgress => "↑↓ select · x cancel worker · Enter toggle log · 1-4 tabs · ? help · C cleanup · q quit",
-            Tab::Logs => "↑↓ scroll · p filter by selected PR · a all logs · 1-4 tabs · ? help · C cleanup · q quit",
-            Tab::Settings => "↑↓ select · ←→ adjust · 1-4 tabs · ? help · C cleanup · q quit",
+            Tab::Dashboard => "↑↓ select · Enter detail · r resolve · A/a auto on/off · f refresh · o open PR · / search · 1-4 tabs · ? help · C cleanup · q quit",
+            Tab::InProgress => "↑↓ select · r resolve · A auto on/off · x cancel worker · Enter toggle log · 1-4 tabs · ? help · C cleanup · q quit",
+            Tab::Logs => "↑↓ scroll · r resolve · A auto on/off · p filter by selected PR · a all logs · 1-4 tabs · ? help · C cleanup · q quit",
+            Tab::Settings => "↑↓ select · ←→ adjust · r resolve · A auto on/off · 1-4 tabs · ? help · C cleanup · q quit",
         }
     };
     Paragraph::new(vec![
@@ -314,7 +365,7 @@ fn footer(app: &App) -> Paragraph<'_> {
             Style::default().fg(Color::DarkGray),
         )),
         Line::from(Span::raw(format!(
-            "auto {} (A toggles) · poll {}s · auto rounds ≤{} · settling timeout {}m",
+            "auto {} (A toggles; a on Dashboard) · poll {}s · auto rounds ≤{} · settling timeout {}m",
             if app.settings.auto_resolve_enabled {
                 "ON"
             } else {
@@ -635,7 +686,7 @@ fn detail_text(app: &App, pr: &PullRequestSnapshot) -> String {
             ));
         }
         if !app.settings.auto_resolve_enabled {
-            s.push_str("Auto-resolve: OFF (press A to enable · r to resolve manually)\n");
+            s.push_str("Auto-resolve: OFF (press A/a to enable · r to resolve manually)\n");
         }
     }
     s
@@ -831,7 +882,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
     let s = &app.settings;
     let rows = [
         format!(
-            "Auto-resolve workers: {}   (←→/Enter toggle, default OFF — OFF = manual r only)",
+            "Auto-resolve workers: {}   (←→/Enter/A toggle, default OFF — OFF = manual r only)",
             if s.auto_resolve_enabled { "ON" } else { "OFF" }
         ),
         format!(
@@ -980,12 +1031,14 @@ Prloom — @me PR tracker + OpenCode worker dispatcher
 Tabs: 1 Dashboard · 2 In Progress · 3 Logs · 4 Settings (←→ adjust in Settings)
 
 Dashboard: ↑↓/j/k select · Enter details · r manual Resolve (same gates as auto)
-           A toggle auto-resolve (global, persisted, default OFF) · f/F5 refresh · o open PR
+           A toggle auto-resolve (global, persisted, default OFF; lowercase a also works on Dashboard) · f/F5 refresh · o open PR
            / search (number/title/branches) · 1..8 filter chips toggle, All clears
 In Progress: ↑↓ select · x cancel (queued: no round counted; running: counted, same-signature auto suppressed)
            The Worktrees pane lists all Prloom worktrees: running / deleting / orphan / missing.
-Logs: ↑↓ scroll · p filter to selected PR · a show all
-Global: ? help · C cleanup · q quit
+Logs: ↑↓ scroll · p filter to selected PR · a show all (A still toggles auto-resolve)
+Global: r resolve selected PR · A toggle auto-resolve (both work on every tab) · ? help · C cleanup · q quit
+Status bar (under the tabs) confirms every action: AUTO ON↔OFF transitions, queued/refused
+           resolves, and keys pressed while not ready. Info fades after ~10s; ⚠ warnings stick.
 Cleanup: C scans Prloom worktrees and asks y/n before removing orphans + stale registrations
          (running workers excluded; unfinished agent work in an orphan is lost).
 Quit: q or Ctrl+C stops workers first — running workers are cancelled (OpenCode process tree
@@ -998,7 +1051,7 @@ Old-SHA Request-Changes = carry-over → Waiting ReReview (episode continues, bu
 Post-push settlement: after a worker pushes, no new dispatch (auto or manual) until all
 checks on the new head are terminal AND mergeable != UNKNOWN. 30m timeout only warns.
 
-Auto-resolve OFF (A, or Settings row 1): no new automatic dispatch. Running workers
+Auto-resolve OFF (A anywhere, a on Dashboard, or Settings row 1): no new automatic dispatch. Running workers
 finish; queued auto workers are dropped at revalidation (not counted); manual r still
 works. Polling, settlement, and episode bookkeeping continue, and budgets/dedup are
 preserved — turning it back ON resumes the same episode (and refreshes immediately).
@@ -1049,5 +1102,44 @@ impl PrStateLabel for PullRequestSnapshot {
             PrState::Closed => "CLOSED",
             PrState::Merged => "MERGED",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+    use std::path::PathBuf;
+
+    fn rendered_row(app: &App, width: u16, y: u16) -> String {
+        let backend = TestBackend::new(width, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let mut row = String::new();
+        for x in 0..width {
+            row.push_str(buffer[(x, y)].symbol());
+        }
+        row
+    }
+
+    #[test]
+    fn status_bar_shows_transition_at_narrow_width() {
+        let mut app = App::new(PathBuf::from("."));
+        app.status_message = Some("AUTO: ON → OFF — manual only (r still works)".into());
+        // Status row: header (3) + tab bar (1) => y = 4, no banner up.
+        let row = rendered_row(&app, 40, 4);
+        assert!(
+            row.contains("AUTO: ON → OFF"),
+            "status must be visible, not clipped into the header: {row:?}"
+        );
+    }
+
+    #[test]
+    fn status_bar_shows_ready_hint_without_message() {
+        let app = App::new(PathBuf::from("."));
+        let row = rendered_row(&app, 80, 4);
+        assert!(row.contains("Ready"), "ready hint: {row:?}");
+        assert!(row.contains("auto OFF"), "ready hint shows state: {row:?}");
     }
 }

@@ -145,6 +145,23 @@ enum PrepMsg {
 /// `Finished` before force-killing remaining process trees.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 
+/// How long an info status-bar message stays before it expires.
+/// Warnings (⚠-prefixed) never expire; they stick until replaced.
+pub const STATUS_INFO_TTL: Duration = Duration::from_secs(10);
+
+/// Keys that trigger an action (resolve/auto/refresh) and therefore
+/// deserve feedback even in states where they cannot run.
+fn is_action_key(code: KeyCode) -> bool {
+    matches!(
+        code,
+        KeyCode::Char('r')
+            | KeyCode::Char('A')
+            | KeyCode::Char('a')
+            | KeyCode::Char('f')
+            | KeyCode::F(5)
+    )
+}
+
 struct WorktreeScanOutcome {
     /// Top-level directories currently under the storage worktrees root.
     disk: Vec<PathBuf>,
@@ -249,6 +266,12 @@ pub struct App {
     pub stale: bool,
     pub refresh_error: Option<String>,
     pub status_message: Option<String>,
+    /// When `status_message` was set (for info expiry; see
+    /// `set_status`/`expire_status_at`).
+    status_set_at: Option<std::time::Instant>,
+    /// The message `status_set_at` refers to. Lets legacy direct
+    /// `status_message = …` assignments be stamped on first sight.
+    status_stamped_for: Option<String>,
     pub selected: usize,
     pub filters: BTreeSet<Filter>,
     pub search: String,
@@ -327,6 +350,8 @@ impl App {
             stale: false,
             refresh_error: None,
             status_message: None,
+            status_set_at: None,
+            status_stamped_for: None,
             selected: 0,
             filters: BTreeSet::new(),
             search: String::new(),
@@ -407,6 +432,46 @@ impl App {
     }
     fn log_error(&mut self, pr: Option<u64>, msg: impl Into<String>) {
         self.push_log(LogLevel::Error, pr, msg);
+    }
+
+    /// Set the status-bar message and stamp it for expiry. Prefer
+    /// this over assigning `status_message` directly; direct
+    /// assignments are still stamped on first sight by
+    /// `expire_status_at`.
+    fn set_status(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        self.status_set_at = Some(std::time::Instant::now());
+        self.status_stamped_for = Some(msg.clone());
+        self.status_message = Some(msg);
+    }
+
+    fn expire_status(&mut self) {
+        self.expire_status_at(std::time::Instant::now());
+    }
+
+    /// Clear info statuses older than `STATUS_INFO_TTL`. ⚠ warnings
+    /// persist until replaced.
+    fn expire_status_at(&mut self, now: std::time::Instant) {
+        let Some(msg) = self.status_message.clone() else {
+            self.status_set_at = None;
+            self.status_stamped_for = None;
+            return;
+        };
+        if self.status_stamped_for.as_deref() != Some(msg.as_str()) {
+            self.status_stamped_for = Some(msg);
+            self.status_set_at = Some(now);
+            return;
+        }
+        if msg.starts_with('⚠') {
+            return;
+        }
+        if let Some(at) = self.status_set_at {
+            if now.checked_duration_since(at).unwrap_or_default() >= STATUS_INFO_TTL {
+                self.status_message = None;
+                self.status_set_at = None;
+                self.status_stamped_for = None;
+            }
+        }
     }
 
     pub fn evaluation_of(&self, n: u64) -> Option<Evaluation> {
@@ -670,8 +735,8 @@ impl App {
         self.client = out.client;
         self.me = out.me;
         self.fatal_error = out.fatal_error;
-        if out.status_message.is_some() {
-            self.status_message = out.status_message;
+        if let Some(msg) = out.status_message {
+            self.set_status(msg);
         }
         for entry in out.logs {
             self.push_log(entry.level, entry.pr, entry.message);
@@ -1191,11 +1256,16 @@ impl App {
                     msg.pr_number
                 ),
             );
+            self.set_status(format!("PR #{} not started — shutting down", msg.pr_number));
             return;
         }
         let snapshot = match msg.result {
             Err(e) => {
                 self.log_warn(Some(msg.pr_number), format!("queue start cancelled for PR #{}: targeted refresh failed ({e}); not counted", msg.pr_number));
+                self.set_status(format!(
+                    "⚠ PR #{} revalidation failed — not started (see Logs)",
+                    msg.pr_number
+                ));
                 return;
             }
             Ok(s) => s,
@@ -1226,7 +1296,12 @@ impl App {
                 .or_insert_with(|| TrackerState::new(snapshot.number));
             match decide(tracker, &snapshot, &ev, &ctx, msg.source) {
                 Decision::Dispatch => {
-                    self.start_worker(snapshot, ev, msg.source, worker_tx);
+                    self.start_worker(snapshot.clone(), ev, msg.source, worker_tx);
+                    self.set_status(format!(
+                        "PR #{} worker starting ({})",
+                        snapshot.number,
+                        msg.source.label()
+                    ));
                 }
                 Decision::Wait(why) => {
                     self.log_info(
@@ -1236,6 +1311,7 @@ impl App {
                             msg.pr_number
                         ),
                     );
+                    self.set_status(format!("PR #{} not started: {why}", msg.pr_number));
                 }
             }
         } else {
@@ -1246,6 +1322,10 @@ impl App {
                     msg.pr_number
                 ),
             );
+            self.set_status(format!(
+                "PR #{} no longer open — not started",
+                msg.pr_number
+            ));
             self.prs.retain(|p| p.number != snapshot.number);
         }
     }
@@ -1460,16 +1540,15 @@ impl App {
 
     fn manual_resolve(&mut self, reval_tx: &mpsc::UnboundedSender<RevalMsg>) {
         let Some(pr) = self.selected_pr().cloned() else {
-            self.status_message = Some("No PR selected".into());
+            self.set_status("No PR selected");
             return;
         };
         if self.client.is_none() {
-            self.status_message =
-                Some("No GitHub client (repository/deps problem) — see Logs".into());
+            self.set_status("No GitHub client (repository/deps problem) — see Logs");
             return;
         }
         if self.stale || self.last_refresh.is_none() {
-            self.status_message = Some("Refresh first (f) — stale state never dispatches".into());
+            self.set_status("Refresh first (f) — stale state never dispatches");
             self.log_warn(
                 Some(pr.number),
                 "manual resolve refused: stale state".to_string(),
@@ -1495,11 +1574,11 @@ impl App {
         match decide(tracker, &pr, &ev, &ctx, DispatchSource::Manual) {
             Decision::Dispatch => {
                 self.enqueue(pr.number, DispatchSource::Manual, ev);
-                self.status_message = Some(format!("PR #{} queued (manual)", pr.number));
+                self.set_status(format!("PR #{} queued (manual) — revalidating…", pr.number));
                 self.spawn_revalidations(reval_tx);
             }
             Decision::Wait(why) => {
-                self.status_message = Some(format!("PR #{}: {why}", pr.number));
+                self.set_status(format!("PR #{}: {why}", pr.number));
                 self.log_warn(
                     Some(pr.number),
                     format!("manual resolve refused for PR #{}: {why}", pr.number),
@@ -1517,7 +1596,7 @@ impl App {
                 wm.status = WorkerStatus::Cancelling;
             }
             self.log_warn(Some(prn), format!("cancelling worker {id} for PR #{prn} (running worker counts as a used round; same signature suppressed)"));
-            self.status_message = Some(format!("cancelling {id}…"));
+            self.set_status(format!("cancelling {id}…"));
             return;
         }
         if let Some(q) = self.queue.first().cloned() {
@@ -1529,7 +1608,9 @@ impl App {
                     q.pr_number
                 ),
             );
-            self.status_message = Some(format!("cancelled queued PR #{}", q.pr_number));
+            self.set_status(format!("cancelled queued PR #{}", q.pr_number));
+        } else {
+            self.set_status("no running or queued worker to cancel");
         }
     }
 
@@ -1608,14 +1689,14 @@ impl App {
                 None,
                 "auto-resolve ON: automatic dispatch resumed (episode budgets/dedup unchanged)",
             );
-            self.status_message = Some("AUTO ON — automatic dispatch resumed".into());
+            self.set_status("AUTO: OFF → ON — automatic dispatch resumed");
             self.spawn_refresh(refresh_tx);
         } else {
             self.log_info(
                 None,
                 "auto-resolve OFF: no new automatic dispatch; running workers finish, queued auto workers will be dropped at revalidation (not counted), manual r still works",
             );
-            self.status_message = Some("AUTO OFF — manual only (r still works)".into());
+            self.set_status("AUTO: ON → OFF — manual only (r still works)");
         }
         self.spawn_revalidations(reval_tx);
     }
@@ -1669,6 +1750,13 @@ impl App {
                 self.settings.settlement_timeout_minutes
             ),
         );
+        self.set_status(format!(
+            "settings saved — concurrency {} · auto limit {} · poll {}s · settling {}m",
+            self.settings.worker_concurrency,
+            self.settings.auto_round_limit,
+            self.settings.poll_interval_seconds,
+            self.settings.settlement_timeout_minutes
+        ));
         self.spawn_revalidations(reval_tx);
     }
 
@@ -1714,14 +1802,19 @@ impl App {
         if self.shutting_down {
             if key.code == KeyCode::Char('q') {
                 self.request_quit();
+            } else if is_action_key(key.code) {
+                self.set_status("shutting down — actions unavailable (q again to force)");
             }
             return;
         }
         // While preparation runs, only quit is honored: applying the
         // outcome would clobber anything toggled against defaults.
+        // Action keys still get feedback instead of silent drops.
         if self.init_in_flight {
             if key.code == KeyCode::Char('q') {
                 self.request_quit();
+            } else if is_action_key(key.code) {
+                self.set_status("not ready — still preparing… (q to quit)");
             }
             return;
         }
@@ -1750,7 +1843,7 @@ impl App {
                 }
                 _ => {
                     self.show_cleanup_confirm = false;
-                    self.status_message = Some("cleanup cancelled".into());
+                    self.set_status("cleanup cancelled");
                 }
             }
             return;
@@ -1759,7 +1852,11 @@ impl App {
             match key.code {
                 KeyCode::Char('q') => self.request_quit(),
                 KeyCode::Char('r') => {
+                    self.set_status("retrying repository detection…");
                     self.spawn_prep(prep_tx);
+                }
+                KeyCode::Char('A') | KeyCode::Char('a') | KeyCode::Char('f') => {
+                    self.set_status("unavailable — repository error (r retry · q quit)");
                 }
                 _ => {}
             }
@@ -1770,10 +1867,10 @@ impl App {
         if key.code == KeyCode::Char('C') {
             if self.repo.is_some() {
                 self.help = false;
-                self.status_message = Some("scanning worktrees…".into());
+                self.set_status("scanning worktrees…");
                 self.spawn_worktree_scan(worktree_tx, true);
             } else {
-                self.status_message = Some("cleanup unavailable: no repository loaded".into());
+                self.set_status("cleanup unavailable: no repository loaded");
             }
             return;
         }
@@ -1792,7 +1889,26 @@ impl App {
             _ => {}
         }
         if self.help {
+            if is_action_key(key.code) {
+                self.set_status("help open — press ? to close, then retry");
+            }
             return;
+        }
+        // `r` (manual resolve of the selected PR) and `A` (auto-resolve
+        // toggle) work on every tab: the selected PR is tab-independent,
+        // and silently eating these keys on other tabs is exactly the
+        // "nothing happens" trap. Lowercase `a` stays tab-scoped
+        // (Dashboard alias for `A`; on Logs it clears the log filter).
+        match key.code {
+            KeyCode::Char('r') => {
+                self.manual_resolve(reval_tx);
+                return;
+            }
+            KeyCode::Char('A') => {
+                self.toggle_auto_resolve(reval_tx, refresh_tx);
+                return;
+            }
+            _ => {}
         }
         match self.tab {
             Tab::Dashboard => self.handle_dashboard_key(key, reval_tx, refresh_tx),
@@ -1805,7 +1921,11 @@ impl App {
                 }
                 KeyCode::Enter => self.show_full_log = !self.show_full_log,
                 KeyCode::Char('x') | KeyCode::Char('c') => self.cancel_selected_worker(),
-                _ => {}
+                _ => {
+                    if let KeyCode::Char(c) = key.code {
+                        self.set_status(format!("key `{c}` has no action here — press ? for help"));
+                    }
+                }
             },
             Tab::Logs => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => self.log_scroll += 1,
@@ -1820,7 +1940,11 @@ impl App {
                     self.log_filter_pr = None;
                     self.log_scroll = 0;
                 }
-                _ => {}
+                _ => {
+                    if let KeyCode::Char(c) = key.code {
+                        self.set_status(format!("key `{c}` has no action here — press ? for help"));
+                    }
+                }
             },
             Tab::Settings => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => {
@@ -1834,7 +1958,11 @@ impl App {
                 KeyCode::Enter if self.settings_selected == 0 => {
                     self.toggle_auto_resolve(reval_tx, refresh_tx)
                 }
-                _ => {}
+                _ => {
+                    if let KeyCode::Char(c) = key.code {
+                        self.set_status(format!("key `{c}` has no action here — press ? for help"));
+                    }
+                }
             },
         }
     }
@@ -1856,11 +1984,13 @@ impl App {
                 }
             }
             KeyCode::Enter => self.detail_expanded = !self.detail_expanded,
-            KeyCode::Char('r') => self.manual_resolve(reval_tx),
-            KeyCode::Char('A') => self.toggle_auto_resolve(reval_tx, refresh_tx),
+            // `r` and uppercase `A` are handled globally in `handle_key`;
+            // lowercase `a` is a Dashboard-only alias for the toggle
+            // (on Logs, `a` means "show all logs").
+            KeyCode::Char('a') => self.toggle_auto_resolve(reval_tx, refresh_tx),
             KeyCode::Char('f') | KeyCode::F(5) => {
                 self.spawn_refresh(refresh_tx);
-                self.status_message = Some("refreshing…".into());
+                self.set_status("refreshing…");
             }
             KeyCode::Char('o') => self.open_selected_pr(),
             KeyCode::Char('/') => {
@@ -1887,6 +2017,10 @@ impl App {
                         self.filters.remove(&f);
                     }
                     self.selected = 0;
+                } else {
+                    self.set_status(format!(
+                        "key `{c}` has no action on Dashboard — press ? for help"
+                    ));
                 }
             }
             _ => {}
@@ -1967,6 +2101,7 @@ impl App {
                 }
                 _ = tokio::time::sleep(Duration::from_millis(200)) => {
                     self.tick = self.tick.wrapping_add(1);
+                    self.expire_status();
                     if self.client.is_some() && !self.refresh_in_flight && !self.shutting_down && tokio::time::Instant::now() >= self.next_poll {
                         self.spawn_refresh(&refresh_tx);
                     }
@@ -2168,6 +2303,194 @@ mod tests {
         assert!(
             app.search_active,
             "quit takes precedence without toggling search"
+        );
+    }
+
+    fn test_app() -> (App, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(PathBuf::from("."));
+        // Toggle/adjust paths persist via save_state; keep tests off
+        // the real %LOCALAPPDATA%\Prloom state file.
+        app.storage = Storage::new(dir.path().to_path_buf());
+        (app, dir)
+    }
+
+    async fn press_key(app: &mut App, code: KeyCode) {
+        let (reval_tx, _reval_rx) = mpsc::unbounded_channel();
+        let (refresh_tx, _refresh_rx) = mpsc::unbounded_channel();
+        let (prep_tx, _prep_rx) = mpsc::unbounded_channel();
+        let (cleanup_tx, _cleanup_rx) = mpsc::unbounded_channel();
+        let (worktree_tx, _worktree_rx) = mpsc::unbounded_channel();
+        app.handle_key(
+            KeyEvent::new(code, KeyModifiers::NONE),
+            &reval_tx,
+            &refresh_tx,
+            &prep_tx,
+            &cleanup_tx,
+            &worktree_tx,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn dashboard_a_and_uppercase_a_toggle_auto_with_transition_status() {
+        let (mut app, _dir) = test_app();
+        assert!(!app.settings.auto_resolve_enabled);
+        press_key(&mut app, KeyCode::Char('a')).await;
+        assert!(
+            app.settings.auto_resolve_enabled,
+            "lowercase a must toggle on Dashboard"
+        );
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("AUTO: OFF → ON — automatic dispatch resumed")
+        );
+        press_key(&mut app, KeyCode::Char('A')).await;
+        assert!(!app.settings.auto_resolve_enabled);
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("AUTO: ON → OFF — manual only (r still works)")
+        );
+    }
+
+    #[tokio::test]
+    async fn logs_lowercase_a_keeps_log_meaning_and_uppercase_a_toggles() {
+        let (mut app, _dir) = test_app();
+        app.tab = Tab::Logs;
+        app.log_filter_pr = Some(42);
+        press_key(&mut app, KeyCode::Char('a')).await;
+        assert_eq!(app.log_filter_pr, None);
+        assert!(
+            !app.settings.auto_resolve_enabled,
+            "lowercase a on Logs must not toggle auto-resolve"
+        );
+        press_key(&mut app, KeyCode::Char('A')).await;
+        assert!(
+            app.settings.auto_resolve_enabled,
+            "uppercase A is global and toggles from Logs"
+        );
+    }
+
+    #[tokio::test]
+    async fn action_keys_while_preparing_set_status_without_toggling() {
+        let (mut app, _dir) = test_app();
+        app.init_in_flight = true;
+        press_key(&mut app, KeyCode::Char('A')).await;
+        assert!(!app.settings.auto_resolve_enabled);
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("not ready — still preparing… (q to quit)")
+        );
+        press_key(&mut app, KeyCode::Char('r')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("not ready — still preparing… (q to quit)")
+        );
+        assert!(app.queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn r_with_no_pr_selected_sets_status_on_any_tab() {
+        let (mut app, _dir) = test_app();
+        app.tab = Tab::Logs;
+        press_key(&mut app, KeyCode::Char('r')).await;
+        assert_eq!(app.status_message.as_deref(), Some("No PR selected"));
+    }
+
+    #[tokio::test]
+    async fn help_open_action_key_sets_status_instead_of_silence() {
+        let (mut app, _dir) = test_app();
+        app.help = true;
+        press_key(&mut app, KeyCode::Char('r')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("help open — press ? to close, then retry")
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_dashboard_key_sets_hint_status() {
+        let (mut app, _dir) = test_app();
+        press_key(&mut app, KeyCode::Char('z')).await;
+        let msg = app.status_message.expect("unbound key must give feedback");
+        assert!(msg.contains("`z`"), "status should name the key: {msg}");
+        assert!(msg.contains("no action"), "status should explain: {msg}");
+    }
+
+    #[tokio::test]
+    async fn manual_r_queues_actionable_pr_with_status() {
+        use crate::domain::test_support::*;
+        let (mut app, _dir) = test_app();
+        let mut pr = base_pr();
+        pr.checks.push(check(
+            "ci",
+            "aaa111",
+            CheckStatus::Completed,
+            Conclusion::Failure,
+        ));
+        app.me = Some("me".into());
+        app.last_refresh = Some(app.now());
+        app.evaluations.insert(pr.number, evaluate(&pr, "me"));
+        app.client = Some(Arc::new(GithubClient::new(
+            Arc::new(crate::command::fake::FakeRunner::new()),
+            RepositoryId::new("github.com", "me", "repo"),
+        )));
+        app.prs = vec![pr];
+        press_key(&mut app, KeyCode::Char('r')).await;
+        // Dispatch enqueues, then spawn_revalidations immediately
+        // moves the entry queue -> in-flight revalidation (a slot is
+        // free and a client exists), so the queue drains synchronously.
+        assert_eq!(app.revalidating, 1);
+        assert!(app.queue.is_empty());
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("PR #42 queued (manual) — revalidating…")
+        );
+    }
+
+    #[test]
+    fn revalidation_wait_sets_status() {
+        use crate::domain::test_support::*;
+        let (mut app, _dir) = test_app();
+        app.me = Some("me".into());
+        let snapshot = base_pr();
+        let (worker_tx, _worker_rx) = mpsc::unbounded_channel();
+        app.handle_revalidation(
+            RevalMsg {
+                pr_number: snapshot.number,
+                source: DispatchSource::Manual,
+                result: Ok(snapshot),
+            },
+            &worker_tx,
+        );
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("PR #42 not started: waiting merge")
+        );
+    }
+
+    #[test]
+    fn cancel_with_nothing_sets_status() {
+        let (mut app, _dir) = test_app();
+        app.cancel_selected_worker();
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("no running or queued worker to cancel")
+        );
+    }
+
+    #[test]
+    fn info_status_expires_but_warning_persists() {
+        let (mut app, _dir) = test_app();
+        let now = std::time::Instant::now();
+        app.set_status("refreshing…");
+        app.expire_status_at(now + STATUS_INFO_TTL + Duration::from_secs(1));
+        assert_eq!(app.status_message, None);
+        app.set_status("⚠ GitHub refresh failed — state stale");
+        app.expire_status_at(now + Duration::from_secs(3600));
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("⚠ GitHub refresh failed — state stale")
         );
     }
 
