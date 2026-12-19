@@ -3,14 +3,16 @@
 //! tree-kill, fallback commit/push, remote-SHA verdict) is identical
 //! for every backend; only the program and argv differ.
 //!
-//! The non-OpenCode argv shapes below are provisional, taken from the
-//! backend issues (#9 Claude Code, #10 Codex, #11 Copilot) whose
-//! spikes (permission flags, trust prompts, shim delivery) may amend
-//! them; the per-backend tests here pin the current shape so those
-//! amendments are deliberate, reviewed changes. Only OpenCode is
-//! live-verified today: selecting another backend before its issue
-//! lands is best-effort (notably, Windows `.cmd`-shim installs only
-//! receive a whitespace-flattened prompt — see the executor).
+//! OpenCode's argv is byte-identical to the historical spawn and
+//! Claude Code's was finalised in #9 (see its `build_args` arm).
+//! The Codex and Copilot shapes (#10, #11) remain provisional
+//! pending their spikes; the per-backend tests here pin every
+//! shape so amendments are deliberate, reviewed changes. Only
+//! OpenCode is live-verified today (Claude Code's live QA row is
+//! tracked in #12): selecting Codex or Copilot before its issue
+//! lands is best-effort. Windows `.cmd`-shim installs of any
+//! backend only receive a whitespace-flattened prompt (see the
+//! executor).
 
 use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -201,9 +203,13 @@ impl WorkerBackend {
                 title.to_string(),
                 prompt.to_string(),
             ],
-            // Provisional per #9: no `--bare` (would break
-            // subscription login); full-autonomy parity via
-            // `--dangerously-skip-permissions`.
+            // Final per #9: headless `-p` with streamed JSON for
+            // the tail/log pumps (output is never parsed — the
+            // remote head SHA is the verdict). Full-autonomy
+            // parity with OpenCode's `--auto` via
+            // `--dangerously-skip-permissions`; deliberately no
+            // `--bare`, which would ignore subscription login
+            // and require an API key.
             WorkerBackend::ClaudeCode => vec![
                 "-p".into(),
                 prompt.to_string(),
@@ -262,18 +268,27 @@ mod tests {
     }
 
     #[test]
-    fn provisional_backend_argv_shapes() {
+    fn claude_code_argv_is_final_from_issue_9() {
+        let prompt = "Resolve PR #42: CI failures";
+        let args = WorkerBackend::ClaudeCode.build_args(prompt, "prloom-pr-42-r1", 1);
         assert_eq!(
-            WorkerBackend::ClaudeCode.build_args("p", "t", 1),
+            args,
             vec![
                 "-p",
-                "p",
+                prompt,
                 "--output-format",
                 "stream-json",
                 "--verbose",
                 "--dangerously-skip-permissions"
             ]
         );
+        // Deliberate per #9: `--bare` would ignore subscription
+        // login and require an API key, so it must never appear.
+        assert!(!args.iter().any(|a| a == "--bare"), "{args:?}");
+    }
+
+    #[test]
+    fn provisional_backend_argv_shapes() {
         assert_eq!(
             WorkerBackend::Codex.build_args("p", "t", 1),
             vec!["exec", "--sandbox", "workspace-write", "--json", "p"]

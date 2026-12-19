@@ -1584,7 +1584,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
             "Worker backend",
             s.worker_backend.label().to_string(),
             value,
-            "←→ cycle, default OpenCode; others provisional",
+            "←→ cycle; Codex/Copilot provisional",
         ),
     ];
     let items: Vec<ListItem> = rows.into_iter().map(ListItem::new).collect();
@@ -2091,6 +2091,11 @@ mod tests {
         assert!(
             frame.contains("Copilot CLI"),
             "selected backend label missing:\n{frame}"
+        );
+        // The hint must fit beside even the longest backend label.
+        assert!(
+            frame.contains("Codex/Copilot provisional)"),
+            "backend hint clipped at 80 cols:\n{frame}"
         );
         // The selected (missing) backend is verbose in Tools;
         // unselected ones stay compact.
