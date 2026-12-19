@@ -18,7 +18,7 @@ impl Default for Settings {
         Self {
             worker_concurrency: 3,
             auto_round_limit: 3,
-            poll_interval_seconds: 15,
+            poll_interval_seconds: 60,
             settlement_timeout_minutes: 30,
             auto_resolve_enabled: false,
         }
@@ -44,7 +44,7 @@ mod tests {
         let s = Settings::default();
         assert_eq!(s.worker_concurrency, 3);
         assert_eq!(s.auto_round_limit, 3);
-        assert_eq!(s.poll_interval_seconds, 15);
+        assert_eq!(s.poll_interval_seconds, 60);
         assert!(!s.auto_resolve_enabled);
     }
 

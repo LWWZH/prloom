@@ -1503,7 +1503,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
             "PR poll interval",
             format!("{}s", s.poll_interval_seconds),
             value,
-            "←→ adjust, default 15s",
+            "←→ adjust, default 60s",
         ),
         row(
             "Settlement timeout",
