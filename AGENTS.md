@@ -12,13 +12,15 @@ cargo fmt --check        # rustfmt (edition 2021)
 cargo check
 cargo test               # in-module unit tests + tests/smoke.rs (2, via CARGO_BIN_EXE_prloom)
 cargo test <name-substr> # single test, e.g. cargo test settling_blocks
-cargo clippy --all-targets   # must stay warning-free; `cargo clippy --fix` is safe to run
+cargo clippy --all-targets   # must stay warning-free
 cargo build --release    # target/release/prloom.exe; --cwd <repo> overrides tracked repo
 ```
 
 No CI, no lint config beyond rustfmt/clippy defaults. `Cargo.toml`:
-edition 2021, `rust-version = "1.82"` (dev toolchain 1.100.1 on
-Windows); `tempfile = "3"` (0.3 does not compile here).
+edition 2021, `rust-version = "1.82"` (MSRV) while the dev toolchain
+here is 1.100.1 — post-1.82 std APIs compile locally without warning,
+so check the MSRV before using recent APIs. `tempfile = "3"` is a
+dev-dependency only.
 
 ## Architecture (non-obvious wiring)
 
@@ -54,10 +56,15 @@ Windows); `tempfile = "3"` (0.3 does not compile here).
   (`draw_status_bar` in `ui/mod.rs`) — don't stuff it back into the
   header line, where it was clipped off narrow terminals.
 - `github/client.rs` — all GitHub access via `gh` only (no own auth).
-- `worker/executor.rs` — worktree → `opencode run` → fallback
-  commit/push → remote-SHA verdict → outcome event.
-- `command.rs` — the only place processes are spawned for short
-  commands (`CommandRunner` trait; `fake::FakeRunner` for tests).
+- `worker/` — `executor.rs` lifecycle (worktree → `opencode run` →
+  fallback commit/push → outcome event); `manager.rs` queue types +
+  `decide_outcome` (remote-SHA verdict). The executor spawns
+  `opencode` directly — that long-lived spawn bypasses `command.rs`
+  by design.
+- `command.rs` — the only place *short-lived* commands are spawned
+  (`CommandRunner` trait; `fake::FakeRunner` for tests). Exceptions:
+  the executor's `opencode` spawn above and `app.rs`'s browser
+  openers (`rundll32`/`open`/`xdg-open`).
 
 ## Hard-won operational facts (do not regress)
 
@@ -89,7 +96,10 @@ Windows); `tempfile = "3"` (0.3 does not compile here).
   spawns (`WorkerEvent::RoundStarted` → `record_round_started`).
   Worktree/spawn failures are uncounted `InfraFailed` and must not
   set the dedup suppression flag; crash/no-change/cancel outcomes
-  must suppress same-signature auto-redispatch.
+  must suppress same-signature auto-redispatch. On startup, recovered
+  interrupted workers from a previous run also get
+  `suppress_signature` set at load (`try_discover`) so a restart
+  cannot tight-loop the identical dispatch.
 - **Worker prompt is contractually minimal**: only PR number +
   actionable categories (`worker/prompt.rs`). Never interpolate CI
   logs, review text, or any GitHub-derived strings into the prompt
@@ -114,20 +124,24 @@ Windows); `tempfile = "3"` (0.3 does not compile here).
   staged list is re-filtered at execute time.
 - **Startup UX:** no splash — the real dashboard renders from the
   first frame while preparation (deps → discover → recovery
-  unregister → auth, as a spawned task reporting via `PrepMsg` with
-  progress in the shared `prep_progress` Arc) and every PR fetch
-  (staged `FetchProgress` from `fetch_open_prs`) show progress in a
-  collapsible banner under the header. Don't move init back before
-  alternate-screen or block the draw loop awaiting prep/retry;
-  recovery must stay fast (see background deletion above) or the
-  banner looks hung. Quit before repo discovery must not
-  `save_state()` (global storage root would be clobbered).
+  unregister → auth, as a spawned task running `init()` on a scratch
+  `App` sharing the `prep_progress` Arc, merged back via
+  `apply_prep_outcome` — a storage-root change there clears the
+  cached worktree snapshot, `pending_deletes`, and staged cleanup)
+  and every PR fetch (staged `FetchProgress` from `fetch_open_prs`)
+  show progress in a collapsible banner under the header. Don't move
+  init back before alternate-screen or block the draw loop awaiting
+  prep/retry; recovery must stay fast (see background deletion
+  above) or the banner looks hung. Quit before repo discovery must
+  not `save_state()` (global storage root would be clobbered).
 
 ## State & testing quirks
 
 - Runtime state: `%LOCALAPPDATA%\Prloom\<host>\<owner>\<repo>\`
-  (`state.json` atomic tmp+rename, `logs/`, `worktrees/`). Loading a
-  corrupt state file must error into Logs, never panic.
+  (`state.json` atomic tmp+rename, `logs/`, `worktrees/`).
+  `data_root()` falls back to `./.prloom-data/` (gitignored) when
+  neither `LOCALAPPDATA` nor a home dir is set. Loading a corrupt
+  state file must error into Logs, never panic.
 - **New persisted `Settings` fields need `#[serde(default)]` (or
   `#[serde(default = ...)]`)** matching `Default` (for
   `auto_resolve_enabled`, whose `Default` is `false`, plain
@@ -138,8 +152,11 @@ Windows); `tempfile = "3"` (0.3 does not compile here).
   defaults over a bump.
 - Core logic is testable without network: drive `tracking::engine`
   with `domain::test_support` snapshots; external commands via
-  `command::fake::FakeRunner`. Integration tests can only use the
-  binary (`CARGO_BIN_EXE_prloom`) — there is no lib target.
+  `command::fake::FakeRunner`. `app.rs` tests must use the
+  `test_app()` helper (tempdir `Storage`) — toggle/adjust paths call
+  `save_state()`, which would otherwise write the real
+  `%LOCALAPPDATA%\Prloom` state file. Integration tests can only use
+  the binary (`CARGO_BIN_EXE_prloom`) — there is no lib target.
 - Live verification against a real repo dispatches real workers
   that push to real fork branches. Only launch in a repo the user
   designated, and terminate by killing worker children first, then
