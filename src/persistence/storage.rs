@@ -2,6 +2,7 @@ use crate::config::settings::Settings;
 use crate::domain::RepositoryId;
 use crate::error::{PrloomError, Result};
 use crate::tracking::engine::TrackerState;
+use crate::worker::backend::WorkerBackend;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -17,6 +18,11 @@ pub struct WorkerRecord {
     pub status: String,
     pub dispatch_source: String,
     pub started_at: Option<DateTime<Utc>>,
+    /// Backend the interrupted worker was running under (recovery
+    /// logs only; records are never resumed). Missing in older
+    /// files → OpenCode via `serde(default)`.
+    #[serde(default)]
+    pub backend: WorkerBackend,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -194,6 +200,35 @@ mod tests {
         )
         .unwrap();
         assert!(!storage.load().unwrap().settings.auto_resolve_enabled);
+    }
+
+    #[test]
+    fn legacy_file_without_backend_loads_opencode() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path().to_path_buf());
+        std::fs::write(
+            dir.path().join("state.json"),
+            r#"{"schema_version":1,"settings":{"worker_concurrency":3,"auto_round_limit":3,"poll_interval_seconds":15,"settlement_timeout_minutes":30,"auto_resolve_enabled":false},"trackers":[],"worker_registry":[{"worker_id":"w1-pr9","pr_number":9,"worktree_path":"/wt","log_path":"/log","status":"Running","dispatch_source":"auto","started_at":null}]}"#,
+        )
+        .unwrap();
+        let loaded = storage.load().unwrap();
+        assert_eq!(loaded.settings.worker_backend, WorkerBackend::OpenCode);
+        assert_eq!(loaded.worker_registry[0].backend, WorkerBackend::OpenCode);
+    }
+
+    #[test]
+    fn unknown_backend_value_falls_back_without_failing_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path().to_path_buf());
+        std::fs::write(
+            dir.path().join("state.json"),
+            r#"{"schema_version":1,"settings":{"worker_concurrency":3,"auto_round_limit":3,"poll_interval_seconds":15,"settlement_timeout_minutes":30,"worker_backend":"banana"},"trackers":[],"worker_registry":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            storage.load().unwrap().settings.worker_backend,
+            WorkerBackend::OpenCode
+        );
     }
 
     #[test]

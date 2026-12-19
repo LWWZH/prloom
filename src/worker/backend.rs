@@ -1,0 +1,344 @@
+//! Pluggable worker backends: which local agent CLI a worker round
+//! spawns into the per-PR worktree. The executor lifecycle (timeout,
+//! tree-kill, fallback commit/push, remote-SHA verdict) is identical
+//! for every backend; only the program and argv differ.
+//!
+//! The non-OpenCode argv shapes below are provisional, taken from the
+//! backend issues (#9 Claude Code, #10 Codex, #11 Copilot) whose
+//! spikes (permission flags, trust prompts, shim delivery) may amend
+//! them; the per-backend tests here pin the current shape so those
+//! amendments are deliberate, reviewed changes. Only OpenCode is
+//! live-verified today: selecting another backend before its issue
+//! lands is best-effort (notably, Windows `.cmd`-shim installs only
+//! receive a whitespace-flattened prompt — see the executor).
+
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub enum WorkerBackend {
+    #[default]
+    #[serde(rename = "opencode")]
+    OpenCode,
+    #[serde(rename = "claude_code")]
+    ClaudeCode,
+    #[serde(rename = "codex")]
+    Codex,
+    #[serde(rename = "copilot")]
+    Copilot,
+    /// Catch-all for unknown values in hand-edited `state.json`
+    /// files: the manual `Deserialize` impl below maps anything
+    /// unrecognised (unknown strings *and* non-string JSON values)
+    /// here rather than failing the load, and
+    /// `Settings::sanitize()` normalises it to `OpenCode`. Never
+    /// produced by the UI (`ALL`/`next`/`prev` skip it) and never
+    /// persisted once sanitised.
+    Unknown,
+}
+
+/// Tolerant deserialization: known backend names map to their
+/// variants; every other value — unknown strings, numbers, booleans,
+/// null, arrays, objects — becomes `Unknown` instead of an error,
+/// so a hand-edited `state.json` still loads (and `sanitize()`
+/// then falls back to OpenCode).
+impl<'de> Deserialize<'de> for WorkerBackend {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct BackendVisitor;
+
+        impl<'de> Visitor<'de> for BackendVisitor {
+            type Value = WorkerBackend;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a worker backend name")
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<WorkerBackend, E> {
+                Ok(match v {
+                    "opencode" => WorkerBackend::OpenCode,
+                    "claude_code" => WorkerBackend::ClaudeCode,
+                    "codex" => WorkerBackend::Codex,
+                    "copilot" => WorkerBackend::Copilot,
+                    _ => WorkerBackend::Unknown,
+                })
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<WorkerBackend, E>
+            where
+                E: serde::de::Error,
+            {
+                self.visit_str(&v)
+            }
+
+            fn visit_bool<E>(self, _v: bool) -> Result<WorkerBackend, E> {
+                Ok(WorkerBackend::Unknown)
+            }
+
+            fn visit_i64<E>(self, _v: i64) -> Result<WorkerBackend, E> {
+                Ok(WorkerBackend::Unknown)
+            }
+
+            fn visit_u64<E>(self, _v: u64) -> Result<WorkerBackend, E> {
+                Ok(WorkerBackend::Unknown)
+            }
+
+            fn visit_f64<E>(self, _v: f64) -> Result<WorkerBackend, E> {
+                Ok(WorkerBackend::Unknown)
+            }
+
+            fn visit_none<E>(self) -> Result<WorkerBackend, E> {
+                Ok(WorkerBackend::Unknown)
+            }
+
+            fn visit_unit<E>(self) -> Result<WorkerBackend, E> {
+                Ok(WorkerBackend::Unknown)
+            }
+
+            fn visit_some<D>(self, de: D) -> Result<WorkerBackend, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                WorkerBackend::deserialize(de)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<WorkerBackend, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(WorkerBackend::Unknown)
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<WorkerBackend, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(WorkerBackend::Unknown)
+            }
+        }
+
+        deserializer.deserialize_any(BackendVisitor)
+    }
+}
+
+impl WorkerBackend {
+    /// Every selectable backend, in Settings cycle order.
+    pub const ALL: [WorkerBackend; 4] = [
+        WorkerBackend::OpenCode,
+        WorkerBackend::ClaudeCode,
+        WorkerBackend::Codex,
+        WorkerBackend::Copilot,
+    ];
+
+    /// Human-readable name for logs, status lines, and the UI.
+    pub fn label(&self) -> &'static str {
+        match self {
+            WorkerBackend::Unknown => "OpenCode",
+            WorkerBackend::OpenCode => "OpenCode",
+            WorkerBackend::ClaudeCode => "Claude Code",
+            WorkerBackend::Codex => "Codex",
+            WorkerBackend::Copilot => "Copilot CLI",
+        }
+    }
+
+    /// Program name as spawned (PATH-resolved by the caller).
+    pub fn program(&self) -> &'static str {
+        match self {
+            WorkerBackend::Unknown | WorkerBackend::OpenCode => "opencode",
+            WorkerBackend::ClaudeCode => "claude",
+            WorkerBackend::Codex => "codex",
+            WorkerBackend::Copilot => "copilot",
+        }
+    }
+
+    /// Backend for a program name (`opencode`, `claude`, …), if any.
+    /// Used to scope PATH-shim resolution to worker programs only.
+    pub fn from_program(program: &str) -> Option<WorkerBackend> {
+        Self::ALL.iter().copied().find(|b| b.program() == program)
+    }
+
+    /// Version-probe arguments (single `--version` for every backend;
+    /// Copilot's probe is confirmed in #11).
+    pub fn version_args(&self) -> Vec<String> {
+        vec!["--version".to_string()]
+    }
+
+    /// Next selectable backend in cycle order (wraps; `Unknown`
+    /// is treated as sitting at `OpenCode`, though `sanitize()`
+    /// should already have normalised it).
+    pub fn next(&self) -> WorkerBackend {
+        let idx = Self::ALL.iter().position(|b| b == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    /// Previous selectable backend in cycle order (wraps).
+    pub fn prev(&self) -> WorkerBackend {
+        match Self::ALL.iter().position(|b| b == self) {
+            Some(0) | None => Self::ALL[Self::ALL.len() - 1],
+            Some(idx) => Self::ALL[idx - 1],
+        }
+    }
+
+    /// Argv (excluding the program) for one worker round. `title`
+    /// is the per-round job title; `round` is the 1-based round
+    /// count, already encoded in `title` for OpenCode.
+    pub fn build_args(&self, prompt: &str, title: &str, round: u32) -> Vec<String> {
+        // `round` is part of the uniform signature for backends that
+        // need it (none today beyond the title encoding for OpenCode).
+        let _ = round;
+        match self {
+            // Byte-identical to the historical hard-coded spawn.
+            WorkerBackend::Unknown | WorkerBackend::OpenCode => vec![
+                "run".into(),
+                "--auto".into(),
+                "--format".into(),
+                "json".into(),
+                "--title".into(),
+                title.to_string(),
+                prompt.to_string(),
+            ],
+            // Provisional per #9: no `--bare` (would break
+            // subscription login); full-autonomy parity via
+            // `--dangerously-skip-permissions`.
+            WorkerBackend::ClaudeCode => vec![
+                "-p".into(),
+                prompt.to_string(),
+                "--output-format".into(),
+                "stream-json".into(),
+                "--verbose".into(),
+                "--dangerously-skip-permissions".into(),
+            ],
+            // Provisional per #10: `--full-auto` is unsupported
+            // upstream; `workspace-write` is the automation sandbox.
+            WorkerBackend::Codex => vec![
+                "exec".into(),
+                "--sandbox".into(),
+                "workspace-write".into(),
+                "--json".into(),
+                prompt.to_string(),
+            ],
+            // Provisional per #11, whose spike finalises the flag
+            // set (including the autopilot-continuation budget,
+            // pinned here as a constant until then).
+            WorkerBackend::Copilot => vec![
+                "-p".into(),
+                prompt.to_string(),
+                "--autopilot".into(),
+                "--yolo".into(),
+                "--no-ask-user".into(),
+                "--max-autopilot-continues".into(),
+                "10".into(),
+                "--output-format".into(),
+                "json".into(),
+                "--no-auto-update".into(),
+            ],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opencode_argv_is_byte_identical_to_historical_spawn() {
+        let args = WorkerBackend::OpenCode.build_args("the prompt", "prloom-pr-7-r2", 2);
+        assert_eq!(
+            args,
+            vec![
+                "run",
+                "--auto",
+                "--format",
+                "json",
+                "--title",
+                "prloom-pr-7-r2",
+                "the prompt"
+            ]
+        );
+    }
+
+    #[test]
+    fn provisional_backend_argv_shapes() {
+        assert_eq!(
+            WorkerBackend::ClaudeCode.build_args("p", "t", 1),
+            vec![
+                "-p",
+                "p",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--dangerously-skip-permissions"
+            ]
+        );
+        assert_eq!(
+            WorkerBackend::Codex.build_args("p", "t", 1),
+            vec!["exec", "--sandbox", "workspace-write", "--json", "p"]
+        );
+        assert_eq!(
+            WorkerBackend::Copilot.build_args("p", "t", 1),
+            vec![
+                "-p",
+                "p",
+                "--autopilot",
+                "--yolo",
+                "--no-ask-user",
+                "--max-autopilot-continues",
+                "10",
+                "--output-format",
+                "json",
+                "--no-auto-update"
+            ]
+        );
+    }
+
+    #[test]
+    fn programs_labels_and_version_args() {
+        let cases = [
+            (WorkerBackend::OpenCode, "opencode", "OpenCode"),
+            (WorkerBackend::ClaudeCode, "claude", "Claude Code"),
+            (WorkerBackend::Codex, "codex", "Codex"),
+            (WorkerBackend::Copilot, "copilot", "Copilot CLI"),
+        ];
+        for (b, program, label) in cases {
+            assert_eq!(b.program(), program);
+            assert_eq!(b.label(), label);
+            assert_eq!(b.version_args(), vec!["--version".to_string()]);
+        }
+        assert_eq!(WorkerBackend::default(), WorkerBackend::OpenCode);
+    }
+
+    #[test]
+    fn cycling_wraps_and_skips_unknown() {
+        assert_eq!(WorkerBackend::OpenCode.next(), WorkerBackend::ClaudeCode);
+        assert_eq!(WorkerBackend::Copilot.next(), WorkerBackend::OpenCode);
+        assert_eq!(WorkerBackend::OpenCode.prev(), WorkerBackend::Copilot);
+        assert_eq!(WorkerBackend::ClaudeCode.prev(), WorkerBackend::OpenCode);
+        assert_eq!(WorkerBackend::Unknown.next(), WorkerBackend::ClaudeCode);
+        assert_eq!(WorkerBackend::Unknown.prev(), WorkerBackend::Copilot);
+    }
+
+    #[test]
+    fn non_string_values_deserialize_as_unknown_not_error() {
+        for json in ["42", "3.5", "true", "null", "[]", "{}"] {
+            let b: WorkerBackend = serde_json::from_str(json).unwrap();
+            assert_eq!(b, WorkerBackend::Unknown, "{json} must map to Unknown");
+        }
+        assert_eq!(
+            WorkerBackend::from_program("codex"),
+            Some(WorkerBackend::Codex)
+        );
+        assert_eq!(WorkerBackend::from_program("git"), None);
+    }
+
+    #[test]
+    fn unknown_serialized_value_deserializes_as_unknown_not_error() {
+        let b: WorkerBackend = serde_json::from_str(r#""banana""#).unwrap();
+        assert_eq!(b, WorkerBackend::Unknown);
+        let b: WorkerBackend = serde_json::from_str(r#""copilot""#).unwrap();
+        assert_eq!(b, WorkerBackend::Copilot);
+    }
+}

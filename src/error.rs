@@ -13,8 +13,8 @@ pub enum PrloomError {
     GitHubCliNotInstalled,
     #[error("`gh` is not authenticated (run `gh auth login`)")]
     GitHubAuthenticationFailed,
-    #[error("OpenCode is not installed or not on PATH")]
-    OpenCodeNotInstalled,
+    #[error("{0} is not installed or not on PATH")]
+    BackendNotInstalled(String),
     #[error("GitHub fetch failed: {0}")]
     GitHubFetchFailed(String),
     #[error("GitHub rate limit exceeded")]
@@ -25,8 +25,8 @@ pub enum PrloomError {
     WorktreeCreationFailed(String),
     #[error("branch checkout failed: {0}")]
     BranchCheckoutFailed(String),
-    #[error("OpenCode failed to start: {0}")]
-    OpenCodeStartFailed(String),
+    #[error("{0} failed to start: {1}")]
+    BackendStartFailed(String, String),
     #[error("worker crashed: {0}")]
     WorkerCrashed(String),
     #[error("push rejected: {0}")]

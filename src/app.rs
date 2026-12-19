@@ -103,7 +103,7 @@ impl PrepProgress {
 
     pub fn label(&self) -> String {
         match self.stage {
-            PrepStage::CheckingDeps => "Checking dependencies (git / gh / opencode)…".to_string(),
+            PrepStage::CheckingDeps => "Checking dependencies (git / gh / worker CLI)…".to_string(),
             PrepStage::DiscoveringRepo => "Discovering current Git repository…".to_string(),
             PrepStage::LoadingState => "Restoring previous state…".to_string(),
             PrepStage::RecoveringWorktrees { done, total } => {
@@ -731,6 +731,7 @@ impl App {
                     status: format!("{:?}", w.status),
                     dispatch_source: w.source.label().to_string(),
                     started_at: Some(w.started_at),
+                    backend: w.backend,
                 })
                 .collect(),
             last_successful_refresh: self.last_refresh,
@@ -825,20 +826,34 @@ impl App {
     async fn init(&mut self) {
         self.set_prep_stage(PrepStage::CheckingDeps);
         self.deps = check_dependencies(self.runner.as_ref()).await;
-        if self.deps.all_present() {
-            self.log_info(None, format!("dependencies ok: {}", self.deps.summary()));
+        self.set_prep_stage(PrepStage::DiscoveringRepo);
+        self.try_discover().await;
+        // The verdict needs the *selected* backend, which is only
+        // known once persisted settings have loaded (globally, or
+        // per-repo in `try_discover`); probing above already ran
+        // unconditionally for every backend. Missing unselected
+        // backends never warn.
+        let backend = self.settings.worker_backend;
+        if self.deps.required_present(backend) {
+            self.log_info(
+                None,
+                format!("dependencies ok: {}", self.deps.summary(backend)),
+            );
         } else {
             self.log_error(
                 None,
                 format!(
-                    "missing dependencies: {} (install git/gh/OpenCode and authenticate gh)",
-                    self.deps.summary()
+                    "missing dependencies: {} (install git/gh/{} and authenticate gh)",
+                    self.deps.summary(backend),
+                    backend.label()
                 ),
             );
-            self.status_message = Some("⚠ dependency missing — see Logs".into());
+            // Discovery may already have set a more specific status
+            // (state-file error, gh auth failure); don't overwrite it.
+            if self.status_message.is_none() {
+                self.status_message = Some("⚠ dependency missing — see Logs".into());
+            }
         }
-        self.set_prep_stage(PrepStage::DiscoveringRepo);
-        self.try_discover().await;
         self.set_prep_stage(PrepStage::Ready);
     }
 
@@ -888,8 +903,9 @@ impl App {
                                                 self.log_info(
                                                     rec.pr_number.into(),
                                                     format!(
-                                                        "unregistered orphan worktree {}; directory deletion scheduled in background",
-                                                        p.display()
+                                                        "unregistered orphan worktree {} (backend {}); directory deletion scheduled in background",
+                                                        p.display(),
+                                                        rec.backend.label()
                                                     ),
                                                 );
                                             }
@@ -1465,6 +1481,10 @@ impl App {
             .map(|r| r.remote_url.clone())
             .unwrap_or_default();
         let purl = push_url(&remote_url, &head_owner, &head_repo);
+        // Snapshot the selected backend now: changing the setting
+        // mid-flight must not affect this worker, and queued
+        // dispatches only pick a backend up when they start here.
+        let backend = self.settings.worker_backend;
         let job = WorkerJob {
             worker_id: wid.clone(),
             pr: pr.clone(),
@@ -1480,6 +1500,7 @@ impl App {
             log_path: log_path.clone(),
             push_url: purl,
             finished_round: tracker_round,
+            backend,
         };
         let info = WorkerInfo {
             id: wid.clone(),
@@ -1495,6 +1516,7 @@ impl App {
             tail: Arc::new(std::sync::Mutex::new(vec![])),
             cancel: Arc::new(AtomicBool::new(false)),
             round_label: format!("r{tracker_round}"),
+            backend,
             pid: None,
         };
         let cancel = info.cancel.clone();
@@ -1503,9 +1525,10 @@ impl App {
         self.log_info(
             Some(pr.number),
             format!(
-                "worker {wid} preparing for PR #{} via {}",
+                "worker {wid} preparing for PR #{} via {} ({})",
                 pr.number,
-                source.label()
+                source.label(),
+                backend.label()
             ),
         );
         let runner = self.runner.clone();
@@ -1856,17 +1879,31 @@ impl App {
                 self.next_poll = tokio::time::Instant::now()
                     + Duration::from_secs(self.settings.poll_interval_seconds);
             }
-            _ => {
+            4 => {
                 let v = self.settings.settlement_timeout_minutes as i64 + delta * 5;
                 self.settings.settlement_timeout_minutes = v.clamp(1, 1440) as u64;
             }
+            5 => {
+                // Worker-backend row: cycle the selectable backends
+                // (wrapping). Running workers keep their snapshotted
+                // backend; the next started worker uses the new one.
+                // Budgets and dedup state are untouched.
+                self.settings.worker_backend = if delta >= 0 {
+                    self.settings.worker_backend.next()
+                } else {
+                    self.settings.worker_backend.prev()
+                };
+            }
+            // Selection is clamped to rows 0..=5 in the key handler;
+            // anything else is unreachable and must not remap a row.
+            _ => {}
         }
         self.settings.sanitize();
         self.save_state();
         self.log_info(
             None,
             format!(
-                "settings updated: auto_resolve={} concurrency={} auto_limit={} poll={}s settlement_timeout={}m",
+                "settings updated: auto_resolve={} concurrency={} auto_limit={} poll={}s settlement_timeout={}m backend={}",
                 if self.settings.auto_resolve_enabled {
                     "on"
                 } else {
@@ -1875,15 +1912,17 @@ impl App {
                 self.settings.worker_concurrency,
                 self.settings.auto_round_limit,
                 self.settings.poll_interval_seconds,
-                self.settings.settlement_timeout_minutes
+                self.settings.settlement_timeout_minutes,
+                self.settings.worker_backend.program()
             ),
         );
         self.set_status(format!(
-            "settings saved — concurrency {} · auto limit {} · poll {}s · settling {}m",
+            "settings saved — concurrency {} · auto limit {} · poll {}s · settling {}m · backend {}",
             self.settings.worker_concurrency,
             self.settings.auto_round_limit,
             self.settings.poll_interval_seconds,
-            self.settings.settlement_timeout_minutes
+            self.settings.settlement_timeout_minutes,
+            self.settings.worker_backend.label()
         ));
         self.spawn_revalidations(reval_tx);
     }
@@ -2112,7 +2151,7 @@ impl App {
                     self.settings_selected = self.settings_selected.saturating_sub(1)
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    self.settings_selected = (self.settings_selected + 1).min(4)
+                    self.settings_selected = (self.settings_selected + 1).min(5)
                 }
                 KeyCode::Left => self.adjust_setting(-1, reval_tx, refresh_tx),
                 KeyCode::Right => self.adjust_setting(1, reval_tx, refresh_tx),
@@ -2380,6 +2419,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worker::backend::WorkerBackend;
 
     #[test]
     fn prep_progress_percent_and_recovery_label() {
@@ -2411,6 +2451,7 @@ mod tests {
             tail: Arc::new(std::sync::Mutex::new(vec![])),
             cancel: Arc::new(AtomicBool::new(false)),
             round_label: "r1".into(),
+            backend: WorkerBackend::OpenCode,
             pid: Some(1234),
         }
     }
@@ -2569,6 +2610,64 @@ mod tests {
         assert_eq!(
             app.status_message.as_deref(),
             Some("AUTO: ON → OFF — manual only (r still works)")
+        );
+    }
+
+    #[tokio::test]
+    async fn settings_backend_row_cycles_wraps_and_preserves_budgets() {
+        let (mut app, _dir) = test_app();
+        app.tab = Tab::Settings;
+        app.settings_selected = 5;
+        let mut t = TrackerState::new(42);
+        t.auto_rounds_used = 2;
+        t.manual_extra_rounds = 1;
+        t.suppress_signature = true;
+        t.last_signature = Some("abc|ci:x".into());
+        app.trackers.insert(42, t);
+        press_key(&mut app, KeyCode::Right).await;
+        assert_eq!(app.settings.worker_backend, WorkerBackend::ClaudeCode);
+        press_key(&mut app, KeyCode::Right).await;
+        assert_eq!(app.settings.worker_backend, WorkerBackend::Codex);
+        press_key(&mut app, KeyCode::Right).await;
+        assert_eq!(app.settings.worker_backend, WorkerBackend::Copilot);
+        press_key(&mut app, KeyCode::Right).await;
+        assert_eq!(
+            app.settings.worker_backend,
+            WorkerBackend::OpenCode,
+            "cycling wraps past the last backend"
+        );
+        press_key(&mut app, KeyCode::Left).await;
+        assert_eq!(
+            app.settings.worker_backend,
+            WorkerBackend::Copilot,
+            "left wraps below the first backend"
+        );
+        // Selection clamp knows row 5 exists and stops there.
+        press_key(&mut app, KeyCode::Down).await;
+        assert_eq!(app.settings_selected, 5);
+        // Backend changes never reset budgets or dedup suppression.
+        let t = &app.trackers[&42];
+        assert_eq!(t.auto_rounds_used, 2);
+        assert_eq!(t.manual_extra_rounds, 1);
+        assert!(t.suppress_signature);
+        assert_eq!(t.last_signature.as_deref(), Some("abc|ci:x"));
+    }
+
+    #[tokio::test]
+    async fn start_worker_snapshots_backend_against_later_setting_changes() {
+        let (mut app, _dir) = test_app();
+        app.runner = Arc::new(crate::command::fake::FakeRunner::new());
+        app.settings.worker_backend = WorkerBackend::Codex;
+        let pr = crate::domain::test_support::base_pr();
+        let ev = crate::domain::evaluate(&pr, "me");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.start_worker(pr, ev, DispatchSource::Manual, &tx);
+        assert_eq!(app.workers[0].backend, WorkerBackend::Codex);
+        app.settings.worker_backend = WorkerBackend::Copilot;
+        assert_eq!(
+            app.workers[0].backend,
+            WorkerBackend::Codex,
+            "a running worker keeps the backend snapshotted at start"
         );
     }
 

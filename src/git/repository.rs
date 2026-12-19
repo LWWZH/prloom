@@ -1,6 +1,7 @@
 use crate::command::{CommandRunner, CommandSpec};
 use crate::domain::RepositoryId;
 use crate::error::{PrloomError, Result};
+use crate::worker::backend::WorkerBackend;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -124,16 +125,43 @@ pub struct DepsStatus {
     pub git: Option<String>,
     pub gh: Option<String>,
     pub opencode: Option<String>,
+    pub claude: Option<String>,
+    pub codex: Option<String>,
+    pub copilot: Option<String>,
     pub git_err: Option<String>,
     pub gh_err: Option<String>,
     pub opencode_err: Option<String>,
+    pub claude_err: Option<String>,
+    pub codex_err: Option<String>,
+    pub copilot_err: Option<String>,
 }
 
 impl DepsStatus {
-    pub fn all_present(&self) -> bool {
-        self.git.is_some() && self.gh.is_some() && self.opencode.is_some()
+    /// `(version, error)` probe pair for one worker backend.
+    pub fn backend_status(&self, backend: WorkerBackend) -> (&Option<String>, &Option<String>) {
+        match backend {
+            WorkerBackend::Unknown | WorkerBackend::OpenCode => {
+                (&self.opencode, &self.opencode_err)
+            }
+            WorkerBackend::ClaudeCode => (&self.claude, &self.claude_err),
+            WorkerBackend::Codex => (&self.codex, &self.codex_err),
+            WorkerBackend::Copilot => (&self.copilot, &self.copilot_err),
+        }
     }
-    pub fn summary(&self) -> String {
+
+    pub fn backend_present(&self, backend: WorkerBackend) -> bool {
+        self.backend_status(backend).0.is_some()
+    }
+
+    /// git + gh + the *selected* backend. Missing unselected
+    /// backends never count against required dependencies.
+    pub fn required_present(&self, backend: WorkerBackend) -> bool {
+        self.git.is_some() && self.gh.is_some() && self.backend_present(backend)
+    }
+
+    /// One-line summary for the header: git / gh / selected backend
+    /// only (width); unselected backends appear in Settings instead.
+    pub fn summary(&self, backend: WorkerBackend) -> String {
         let fmt = |name: &str, v: &Option<String>| match v {
             Some(v) => format!("{name} {}", v.lines().next().unwrap_or("")),
             None => format!("{name} MISSING"),
@@ -142,14 +170,18 @@ impl DepsStatus {
             "{} · {} · {}",
             fmt("git", &self.git),
             fmt("gh", &self.gh),
-            fmt("opencode", &self.opencode)
+            fmt(backend.program(), self.backend_status(backend).0)
         )
     }
 }
 
-async fn probe(runner: &dyn CommandRunner, program: &str) -> (Option<String>, Option<String>) {
+async fn probe(
+    runner: &dyn CommandRunner,
+    program: &str,
+    args: Vec<String>,
+) -> (Option<String>, Option<String>) {
     match runner
-        .execute(&CommandSpec::new(program, vec!["--version".into()]).with_timeout(10))
+        .execute(&CommandSpec::new(program, args).with_timeout(10))
         .await
     {
         Ok(out) if out.success() => (Some(out.stdout.trim().to_string()), None),
@@ -161,17 +193,57 @@ async fn probe(runner: &dyn CommandRunner, program: &str) -> (Option<String>, Op
     }
 }
 
+/// Probe git, gh, and every worker backend CLI. All four backends
+/// are probed regardless of selection so switching the setting in
+/// the running app updates deps verdicts immediately, with no
+/// re-probe; only the *selected* backend gates
+/// [`DepsStatus::required_present`].
 pub async fn check_dependencies(runner: &dyn CommandRunner) -> DepsStatus {
-    let (git, git_err) = probe(runner, "git").await;
-    let (gh, gh_err) = probe(runner, "gh").await;
-    let (opencode, opencode_err) = probe(runner, "opencode").await;
+    let version = |b: WorkerBackend| b.version_args();
+    let (
+        (git, git_err),
+        (gh, gh_err),
+        (opencode, opencode_err),
+        (claude, claude_err),
+        (codex, codex_err),
+        (copilot, copilot_err),
+    ) = tokio::join!(
+        probe(runner, "git", vec!["--version".into()]),
+        probe(runner, "gh", vec!["--version".into()]),
+        probe(
+            runner,
+            WorkerBackend::OpenCode.program(),
+            version(WorkerBackend::OpenCode)
+        ),
+        probe(
+            runner,
+            WorkerBackend::ClaudeCode.program(),
+            version(WorkerBackend::ClaudeCode)
+        ),
+        probe(
+            runner,
+            WorkerBackend::Codex.program(),
+            version(WorkerBackend::Codex)
+        ),
+        probe(
+            runner,
+            WorkerBackend::Copilot.program(),
+            version(WorkerBackend::Copilot)
+        ),
+    );
     DepsStatus {
         git,
         gh,
         opencode,
+        claude,
+        codex,
+        copilot,
         git_err,
         gh_err,
         opencode_err,
+        claude_err,
+        codex_err,
+        copilot_err,
     }
 }
 
@@ -214,6 +286,43 @@ mod tests {
         assert!(parse_remote_url("/some/local/path").is_none());
         assert!(parse_remote_url("../relative").is_none());
     }
+    #[tokio::test]
+    async fn deps_required_ignores_missing_unselected_backends() {
+        use crate::command::fake::FakeRunner;
+        use crate::command::CommandOutput;
+        let r = FakeRunner::new();
+        let missing = |stderr: &str| CommandOutput {
+            code: Some(127),
+            stdout: String::new(),
+            stderr: stderr.to_string(),
+        };
+        // Claude/Codex absent; everything else succeeds (the
+        // FakeRunner default is a successful empty response).
+        r.on("claude", missing("not found"));
+        r.on("codex", missing("not found"));
+        r.on("copilot", FakeRunner::ok("copilot 1.0"));
+        let deps = check_dependencies(&r).await;
+        assert!(deps.required_present(WorkerBackend::Copilot));
+        assert!(deps.required_present(WorkerBackend::OpenCode));
+        assert!(!deps.required_present(WorkerBackend::ClaudeCode));
+        assert!(!deps.required_present(WorkerBackend::Codex));
+        // Header summary names git/gh/selected only.
+        let summary = deps.summary(WorkerBackend::Copilot);
+        assert!(summary.contains("copilot"), "{summary}");
+        assert!(!summary.contains("claude"), "{summary}");
+        assert!(!summary.contains("codex"), "{summary}");
+        // Every backend was probed, with its version args.
+        let calls = r.calls.lock().unwrap();
+        for program in ["git", "gh", "opencode", "claude", "codex", "copilot"] {
+            assert!(
+                calls
+                    .iter()
+                    .any(|c| c.program == program && c.args == ["--version"]),
+                "no --version probe recorded for {program}"
+            );
+        }
+    }
+
     #[test]
     fn push_url_preserves_ssh() {
         assert_eq!(

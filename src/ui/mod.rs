@@ -2,6 +2,7 @@ use crate::app::{App, Filter, PrepStage, WorktreeKind, SHUTDOWN_GRACE};
 use crate::domain::*;
 use crate::logging::event::LogLevel;
 use crate::tracking::engine::Phase;
+use crate::worker::backend::WorkerBackend;
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -432,14 +433,17 @@ fn header(app: &App, compact: bool) -> Paragraph<'_> {
             "Deps: checking… ",
             Style::default().fg(Color::DarkGray),
         ));
-    } else if !app.deps.all_present() {
+    } else if !app.deps.required_present(app.settings.worker_backend) {
         line2_spans.push(Span::styled(
-            format!("Deps: {} — see Logs/Settings ", app.deps.summary()),
+            format!(
+                "Deps: {} — see Logs/Settings ",
+                app.deps.summary(app.settings.worker_backend)
+            ),
             Style::default().fg(Color::Yellow),
         ));
     } else {
         line2_spans.push(Span::styled(
-            format!("Deps: {} ", app.deps.summary()),
+            format!("Deps: {} ", app.deps.summary(app.settings.worker_backend)),
             Style::default().fg(Color::DarkGray),
         ));
     }
@@ -460,7 +464,7 @@ fn tab_bar(app: &App) -> Paragraph<'_> {
         .count();
     let checking_deps =
         app.init_in_flight && matches!(app.prep_snapshot().stage, PrepStage::CheckingDeps);
-    let deps_missing = !checking_deps && !app.deps.all_present();
+    let deps_missing = !checking_deps && !app.deps.required_present(app.settings.worker_backend);
     let mut spans = Vec::new();
     for (i, t) in tabs.iter().enumerate() {
         let active = *t == app.tab;
@@ -1201,6 +1205,7 @@ fn draw_in_progress(frame: &mut Frame, app: &App, area: Rect) {
             (dur, Style::default()),
         ];
         let flex: Vec<(String, Style)> = vec![
+            (w.backend.label().to_string(), Style::default()),
             (format!("[{reasons}]"), Style::default().fg(Color::DarkGray)),
             (
                 format!("log {log_name}"),
@@ -1575,11 +1580,17 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
             value,
             "warning only, default 30m",
         ),
+        row(
+            "Worker backend",
+            s.worker_backend.label().to_string(),
+            value,
+            "←→ cycle, default OpenCode; others provisional",
+        ),
     ];
     let items: Vec<ListItem> = rows.into_iter().map(ListItem::new).collect();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(7), Constraint::Min(4)])
+        .constraints([Constraint::Length(8), Constraint::Min(4)])
         .split(area);
     let mut state = ListState::default();
     state.select(Some(app.settings_selected));
@@ -1609,14 +1620,25 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
             )),
         ])
     };
+    // Compact mode (unselected worker backends) omits the
+    // "missing" word and error detail so all four CLIs fit the
+    // line at 80 cols; the *selected* backend stays verbose
+    // (error detail included) since its absence is the actionable
+    // one, and also drives the header warning, tab badge, init log.
     let tool = |spans: &mut Vec<Span<'static>>,
                 name: &str,
                 present: &Option<String>,
-                err: &Option<String>| {
+                err: &Option<String>,
+                compact: bool| {
         if present.is_some() {
             spans.push(Span::styled(
                 format!("{name} ✓"),
                 Style::default().fg(Color::Green),
+            ));
+        } else if compact {
+            spans.push(Span::styled(
+                format!("{name} ✗"),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
             ));
         } else {
             spans.push(Span::styled(
@@ -1631,16 +1653,21 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
         }
     };
     let mut tool_spans: Vec<Span<'static>> = vec![Span::styled("Tools: ", dim)];
-    tool(&mut tool_spans, "git", &app.deps.git, &app.deps.git_err);
-    tool_spans.push(Span::styled(" · ", dim));
-    tool(&mut tool_spans, "gh", &app.deps.gh, &app.deps.gh_err);
-    tool_spans.push(Span::styled(" · ", dim));
     tool(
         &mut tool_spans,
-        "opencode",
-        &app.deps.opencode,
-        &app.deps.opencode_err,
+        "git",
+        &app.deps.git,
+        &app.deps.git_err,
+        false,
     );
+    tool_spans.push(Span::styled(" · ", dim));
+    tool(&mut tool_spans, "gh", &app.deps.gh, &app.deps.gh_err, false);
+    for backend in WorkerBackend::ALL {
+        tool_spans.push(Span::styled(" · ", dim));
+        let (present, err) = app.deps.backend_status(backend);
+        let compact = backend != app.settings.worker_backend;
+        tool(&mut tool_spans, backend.program(), present, err, compact);
+    }
     let lines: Vec<Line<'static>> = vec![
         kv(
             "Repository",
@@ -1712,7 +1739,7 @@ fn draw_cleanup_confirm(frame: &mut Frame, app: &App, size: Rect) {
 }
 
 pub const HELP_TEXT: &str = "\
-Prloom — @me PR tracker + OpenCode worker dispatcher
+Prloom — @me PR tracker + agent worker dispatcher
 
 Tabs: 1 Dashboard · 2 In Progress · 3 Logs · 4 Settings (←→ adjust in Settings)
 
@@ -1728,7 +1755,7 @@ Status bar (under the tabs) confirms every action: AUTO ON↔OFF transitions, qu
            resolves, and keys pressed while not ready. Info fades after ~10s; ⚠ warnings stick.
 Cleanup: C scans Prloom worktrees and asks y/n before removing orphans + stale registrations
          (running workers excluded; unfinished agent work in an orphan is lost).
-Quit: q or Ctrl+C stops workers first — running workers are cancelled (OpenCode process tree
+Quit: q or Ctrl+C stops workers first — running workers are cancelled (worker process tree
       killed, outcome recorded), queued dropped; q again forces immediate exit.
 
 Actionable = conflict (mergeable=CONFLICTING) · failed completed checks on current head SHA
@@ -1745,7 +1772,7 @@ preserved — turning it back ON resumes the same episode (and refreshes immedia
 
 Rounds: auto budget default 3 per episode. First manual dispatch counts toward it;
 manual extras beyond the budget are counted separately and never restore it.
-A round counts only once OpenCode actually starts. Same head SHA + same reasons
+A round counts only once the selected worker CLI actually starts (Settings row 6). Same head SHA + same reasons
 never auto-redispatches after no-change/crash/cancel.
 
 Worker prompt first line is minimal (`Resolve PR #N: <categories>`); a static scope block
@@ -1904,6 +1931,7 @@ mod tests {
             tail: Arc::new(Mutex::new(vec![])),
             cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             round_label: "r1".into(),
+            backend: WorkerBackend::OpenCode,
             pid: Some(1234),
         });
         app.queue = [7, 8]
@@ -1964,6 +1992,7 @@ mod tests {
             tail: Arc::new(Mutex::new(vec![])),
             cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             round_label: round_label.into(),
+            backend: WorkerBackend::ClaudeCode,
             pid: None,
         };
         app.workers.push(worker(
@@ -2032,6 +2061,83 @@ mod tests {
             ),
         ];
         pr
+    }
+
+    #[test]
+    fn settings_backend_row_and_all_backend_tools_visible_at_80x24() {
+        let mut app = App::new(PathBuf::from("."));
+        app.tab = Tab::Settings;
+        app.deps.git = Some("git version 2.0".into());
+        app.deps.gh = Some("gh version 2.0".into());
+        app.deps.opencode = Some("opencode 1.0".into());
+        // claude/codex/copilot remain missing (None).
+        let frame = rendered_frame(&app, 80, 24);
+        assert!(
+            frame.contains("Worker backend"),
+            "backend row missing:\n{frame}"
+        );
+        assert!(
+            frame.contains("OpenCode"),
+            "default backend value missing:\n{frame}"
+        );
+        for program in ["opencode ✓", "claude ✗", "codex ✗", "copilot ✗"] {
+            assert!(
+                frame.contains(program),
+                "Tools line missing {program}:\n{frame}"
+            );
+        }
+        app.settings.worker_backend = WorkerBackend::Copilot;
+        let frame = rendered_frame(&app, 80, 24);
+        assert!(
+            frame.contains("Copilot CLI"),
+            "selected backend label missing:\n{frame}"
+        );
+        // The selected (missing) backend is verbose in Tools;
+        // unselected ones stay compact.
+        assert!(
+            frame.contains("copilot ✗ missing"),
+            "selected missing backend must show verbose Tools entry:\n{frame}"
+        );
+        assert!(
+            frame.contains("claude ✗"),
+            "unselected stays compact:\n{frame}"
+        );
+    }
+
+    #[test]
+    fn settings_tab_badge_fires_only_for_missing_selected_backend() {
+        let mut app = App::new(PathBuf::from("."));
+        app.deps.git = Some("git version 2.0".into());
+        app.deps.gh = Some("gh version 2.0".into());
+        app.deps.opencode = Some("opencode 1.0".into());
+        // Unselected claude/codex/copilot missing: no badge.
+        let tabs = rendered_row(&app, 80, 3);
+        assert!(
+            !tabs.contains("Settings !"),
+            "unselected missing backends must not badge: {tabs:?}"
+        );
+        // Selected backend missing: badge fires.
+        app.settings.worker_backend = WorkerBackend::Copilot;
+        let tabs = rendered_row(&app, 80, 3);
+        assert!(
+            tabs.contains("Settings !"),
+            "missing selected backend must badge Settings: {tabs:?}"
+        );
+    }
+
+    #[test]
+    fn in_progress_row_shows_backend_label_at_80x24() {
+        let app = in_progress_app();
+        let frame = rendered_frame(&app, 80, 24);
+        let row = frame
+            .lines()
+            .find(|l| l.contains("PR #42"))
+            .expect("running worker row must render");
+        assert!(
+            row.contains("OpenCode"),
+            "backend missing from row: {row:?}"
+        );
+        assert!(row.contains("Running"), "status pushed off row: {row:?}");
     }
 
     #[test]
@@ -2146,6 +2252,7 @@ mod tests {
             tail: Arc::new(Mutex::new(tail)),
             cancel: Arc::new(AtomicBool::new(false)),
             round_label: "r1".into(),
+            backend: WorkerBackend::OpenCode,
             pid: None,
         });
         let frame = rendered_frame(&app, 80, 24);

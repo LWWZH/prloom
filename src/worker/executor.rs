@@ -1,12 +1,13 @@
-//! Worker executor: worktree -> OpenCode process -> fallback
+//! Worker executor: worktree -> worker-backend process -> fallback
 //! commit/push -> remote verification -> outcome report.
 //! Runs as one async task per worker; communicates back through a
 //! channel so the TUI loop never blocks on it.
 
-use crate::command::{kill_process_tree, CommandRunner};
+use crate::command::{kill_process_tree, resolve_program, CommandRunner};
 use crate::domain::{Evaluation, PullRequestSnapshot};
 use crate::git::worktree;
 use crate::tracking::engine::{DispatchSource, WorkerOutcome};
+use crate::worker::backend::WorkerBackend;
 use crate::worker::manager::{decide_outcome, WorkerStatus};
 use crate::worker::prompt::build_prompt;
 use std::io::Write as _;
@@ -25,7 +26,7 @@ pub enum WorkerEvent {
         worker_id: String,
         status: WorkerStatus,
     },
-    /// OpenCode process successfully spawned: the round now counts.
+    /// Worker process successfully spawned: the round now counts.
     RoundStarted {
         worker_id: String,
         pr_number: u64,
@@ -66,6 +67,9 @@ pub struct WorkerJob {
     pub log_path: PathBuf,
     pub push_url: String,
     pub finished_round: u32,
+    /// Backend snapshotted from Settings at dispatch time; the
+    /// running worker keeps it even if the setting changes.
+    pub backend: WorkerBackend,
 }
 
 type Tail = Arc<Mutex<Vec<String>>>;
@@ -83,6 +87,25 @@ const WORKER_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 fn worker_timed_out(elapsed: Duration) -> bool {
     elapsed >= WORKER_TIMEOUT
+}
+
+/// Prompt text as passed to the spawned CLI. Batch shims
+/// (`.cmd`/`.bat`, e.g. npm installs on Windows) cannot receive
+/// multi-line arguments — std rejects them ("batch file arguments
+/// are invalid") and `cmd.exe` truncates at the first newline —
+/// so for shim spawns only, newlines flatten to spaces (the
+/// prompt is natural language; its first-line structure is a
+/// contract for direct spawns and logs, which keep the original).
+fn spawn_prompt(prompt: &str, resolved_program: &Path) -> String {
+    let is_batch = resolved_program
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+    if is_batch {
+        prompt.replace('\n', " ")
+    } else {
+        prompt.to_string()
+    }
 }
 
 /// Unregister the worktree synchronously; delete its (possibly huge)
@@ -162,6 +185,7 @@ pub async fn run_worker(
 ) {
     let pr_number = job.pr.number;
     let wid = job.worker_id.clone();
+    let backend_label = job.backend.label();
     let send = |ev: WorkerEvent| {
         let _ = events.send(ev);
     };
@@ -200,17 +224,17 @@ pub async fn run_worker(
 
     // Cancelled before any worktree exists (e.g. user quit while the
     // worker was still queued in PreparingWorktree): the round never
-    // counts because OpenCode never spawned.
+    // counts because the worker CLI never spawned.
     if cancel.load(Ordering::SeqCst) {
         log(
             true,
             format!(
-                "worker for PR #{pr_number} cancelled before OpenCode start (round not counted)"
+                "worker for PR #{pr_number} cancelled before {backend_label} start (round not counted)"
             ),
         );
         finish(
             WorkerOutcome::InfraFailed {
-                message: "cancelled before OpenCode start".into(),
+                message: format!("cancelled before {backend_label} start"),
             },
             None,
         );
@@ -253,12 +277,12 @@ pub async fn run_worker(
     });
 
     // Cancelled while the worktree was being created: remove it and
-    // finish uncounted rather than spawning OpenCode just to kill it.
+    // finish uncounted rather than spawning the worker just to kill it.
     if cancel.load(Ordering::SeqCst) {
         log(
             true,
             format!(
-                "worker for PR #{pr_number} cancelled before OpenCode start (round not counted)"
+                "worker for PR #{pr_number} cancelled before {backend_label} start (round not counted)"
             ),
         );
         cleanup_async(
@@ -270,7 +294,7 @@ pub async fn run_worker(
         .await;
         finish(
             WorkerOutcome::InfraFailed {
-                message: "cancelled before OpenCode start".into(),
+                message: format!("cancelled before {backend_label} start"),
             },
             None,
         );
@@ -283,10 +307,16 @@ pub async fn run_worker(
     });
     let prompt = build_prompt(pr_number, &job.evaluation);
     let title = format!("prloom-pr-{pr_number}-r{}", job.finished_round);
-    let mut cmd = Command::new("opencode");
-    cmd.args([
-        "run", "--auto", "--format", "json", "--title", &title, &prompt,
-    ])
+    // Long-lived spawn bypasses `command.rs` by design (AGENTS.md);
+    // PATH resolution is shared so `.exe` installs spawn directly
+    // and npm `.cmd` shims spawn by explicit path on Windows.
+    let resolved = resolve_program(job.backend.program());
+    let effective_prompt = spawn_prompt(&prompt, &resolved);
+    let mut cmd = Command::new(resolved);
+    cmd.args(
+        job.backend
+            .build_args(&effective_prompt, &title, job.finished_round),
+    )
     .current_dir(&job.worktree_path)
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
@@ -297,7 +327,9 @@ pub async fn run_worker(
         Err(e) => {
             log(
                 true,
-                format!("OpenCode failed to start for PR #{pr_number}: {e} (round not counted)"),
+                format!(
+                    "{backend_label} failed to start for PR #{pr_number}: {e} (round not counted)"
+                ),
             );
             cleanup_async(
                 runner.as_ref(),
@@ -331,7 +363,7 @@ pub async fn run_worker(
     send(WorkerEvent::Log {
         pr: Some(pr_number),
         warn: false,
-        message: format!("OpenCode started (pid {pid}) for PR #{pr_number}"),
+        message: format!("{backend_label} started (pid {pid}) for PR #{pr_number}"),
     });
 
     let stdout = child.stdout.take();
@@ -479,6 +511,22 @@ pub async fn run_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spawn_prompt_flattens_newlines_only_for_batch_shims() {
+        let prompt = "Resolve PR #42: conflict\n\nOne pass only.";
+        assert_eq!(
+            spawn_prompt(prompt, Path::new("claude.cmd")),
+            "Resolve PR #42: conflict  One pass only."
+        );
+        assert_eq!(
+            spawn_prompt(prompt, Path::new("claude.BAT")),
+            "Resolve PR #42: conflict  One pass only."
+        );
+        // Direct spawns keep the prompt (and its first line) intact.
+        assert_eq!(spawn_prompt(prompt, Path::new("claude.exe")), prompt);
+        assert_eq!(spawn_prompt(prompt, Path::new("claude")), prompt);
+    }
 
     #[test]
     fn worker_timeout_boundary() {

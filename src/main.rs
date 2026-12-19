@@ -24,7 +24,7 @@ use std::path::PathBuf;
 #[command(
     name = "prloom",
     version,
-    about = "Track your own open GitHub PRs and dispatch isolated OpenCode workers to fix actionable problems."
+    about = "Track your own open GitHub PRs and dispatch isolated agent workers to fix actionable problems."
 )]
 struct Args {
     /// Directory of the cloned GitHub repository to track (default: current directory).

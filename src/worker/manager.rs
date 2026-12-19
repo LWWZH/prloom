@@ -1,4 +1,5 @@
 use crate::tracking::engine::DispatchSource;
+use crate::worker::backend::WorkerBackend;
 use chrono::{DateTime, Utc};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -69,7 +70,10 @@ pub struct WorkerInfo {
     pub tail: Arc<Mutex<Vec<String>>>,
     pub cancel: Arc<AtomicBool>,
     pub round_label: String,
-    /// PID of the spawned OpenCode process, once known. Used by the
+    /// Backend snapshotted at start time; immune to later setting
+    /// changes for the life of this worker.
+    pub backend: WorkerBackend,
+    /// PID of the spawned worker process, once known. Used by the
     /// shutdown force path to tree-kill stragglers whose executor task
     /// has not reported `Finished` within the grace period.
     pub pid: Option<u32>,
