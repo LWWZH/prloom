@@ -67,7 +67,7 @@ fn text_width(s: &str) -> usize {
 
 /// Truncate to at most `max` display columns, with an ellipsis when
 /// `max` leaves room for one.
-fn truncate(s: &str, max: usize) -> String {
+pub(crate) fn truncate(s: &str, max: usize) -> String {
     if max == 0 {
         return String::new();
     }
@@ -537,7 +537,7 @@ fn footer(app: &App, compact: bool) -> Paragraph<'_> {
     } else {
         match app.tab {
             Tab::Dashboard => (
-                "↑↓ · PgUp/Dn page · Enter detail · r resolve · R reset · A auto · f refresh · o open · / search · 1-4 · ? help · C cleanup · q quit",
+                "↑↓ · PgUp/Dn · Enter detail · r resolve · R reset · u update · A auto · f refresh · o open · / search · 1-4 · ? help · C cleanup · q quit",
                 "↑↓ · Enter detail · r · A/auto · f · / · ? · q",
             ),
             Tab::InProgress => (
@@ -982,6 +982,27 @@ fn detail_lines(app: &App, pr: &PullRequestSnapshot, width: usize) -> Vec<Line<'
             "[ Open in browser (o) ]"
         } else if text_width("[ Open (o) ]") <= width {
             "[ Open (o) ]"
+        } else {
+            ""
+        };
+        lines.push(Line::from(Span::styled(
+            truncate(label, width),
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )));
+        // Labelled affordance for the `u` update-with-base action
+        // (#17), next to the `o` button. Shown for every PR when
+        // expanded (like `o`); press-time guards in the app explain
+        // merged/closed/display-only cases. Every tier is still
+        // exactly one logical line (empty when nothing fits), so
+        // `detail_line_count` stays in sync with draw at any width.
+        let full = format!("[ Update with {} (u) ]", pr.base_ref);
+        let label = if text_width(&full) <= width {
+            full.as_str()
+        } else if text_width("[ Update (u) ]") <= width {
+            "[ Update (u) ]"
         } else {
             ""
         };
@@ -1803,7 +1824,7 @@ Prloom — @me PR tracker + agent worker dispatcher
 Tabs: 1 Dashboard · 2 In Progress · 3 Logs · 4 Settings (←→ adjust in Settings)
 
 Dashboard: ↑↓/j/k select · PgUp/Dn page · Home/End first/last · Enter details (PgUp/Dn scrolls expanded Details)
-           A toggle auto-resolve (global, persisted, default OFF; lowercase a also works on Dashboard) · f/F5 refresh · o open PR in browser (button in expanded Details)
+           A toggle auto-resolve (global, persisted, default OFF; lowercase a also works on Dashboard) · f/F5 refresh · o open PR in browser (button in expanded Details) · u update PR with its base branch (button in expanded Details)
            / search (number/title/branches) · 1..8 filter chips toggle, All clears
 In Progress: ↑↓ select running workers then queued PRs · PgUp/Dn page · x cancel selected (queued: that PR only, no round counted; running: counted, same-signature auto suppressed)
            Enter toggles compact/full worker output (always shows the latest lines).
@@ -2276,6 +2297,10 @@ mod tests {
             HELP_TEXT.contains("Press R on the Dashboard"),
             "HELP_TEXT must document the round reset:\n{HELP_TEXT}"
         );
+        assert!(
+            HELP_TEXT.contains("u update PR with its base branch"),
+            "HELP_TEXT must document the update-with-base action:\n{HELP_TEXT}"
+        );
     }
 
     #[test]
@@ -2391,8 +2416,8 @@ mod tests {
         app.detail_expanded = true;
         assert_eq!(
             detail_line_count(&app),
-            collapsed + 1,
-            "expanded Details adds exactly the button line at any width"
+            collapsed + 2,
+            "expanded Details adds exactly the open + update button lines at any width"
         );
         // Full label fits at 40 cols too (inner width 38).
         for width in [80u16, 40] {
@@ -2491,9 +2516,12 @@ mod tests {
         // With a tracker, expanded Details adds the episode line, the
         // reset button line and the AUTO-off hint over the bare pane.
         assert_eq!(detail_line_count(&app), expanded_no_tracker + 3);
-        // Collapsed drops both the open button and the reset button.
+        // Collapsed drops the open and update buttons (and the
+        // reset button needs expanded Details), but keeps the
+        // episode line + AUTO-off hint with a tracker present:
+        // the two effects cancel against `expanded_no_tracker`.
         app.detail_expanded = false;
-        assert_eq!(detail_line_count(&app), expanded_no_tracker + 1);
+        assert_eq!(detail_line_count(&app), expanded_no_tracker);
         app.detail_expanded = true;
 
         // Width tiers decide the label; the line always exists expanded.
@@ -2549,8 +2577,118 @@ mod tests {
                 "footer tail must not clip at {width}x40:\n{frame}"
             );
             assert!(
-                frame.contains("PgUp/Dn page") && frame.contains("r resolve"),
+                frame.contains("PgUp/Dn") && frame.contains("r resolve"),
                 "footer must keep its page/resolve wording at {width}x40:\n{frame}"
+            );
+            assert!(
+                frame.contains("u update"),
+                "footer update hint missing at {width}x40:\n{frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn update_with_base_button_shows_in_expanded_details_and_retargets() {
+        let mut app = App::new(PathBuf::from("."));
+        let mut second = actionable_pr();
+        second.number = 43;
+        second.base_ref = "release".into();
+        second.url = "https://github.com/me/repo/pull/43".into();
+        app.prs = vec![actionable_pr(), second];
+        app.detail_expanded = true;
+        let frame = rendered_frame(&app, 80, 24);
+        assert!(
+            frame.contains("[ Update with main (u) ]"),
+            "update button naming the selected PR's base missing at 80x24:\n{frame}"
+        );
+        assert!(
+            frame.contains("[ Open PR #42 in browser (o) ]"),
+            "open button must sit next to the update button:\n{frame}"
+        );
+        // Collapsed Details preview carries no button.
+        app.detail_expanded = false;
+        let frame = rendered_frame(&app, 80, 24);
+        assert!(
+            !frame.contains("[ Update with main (u) ]"),
+            "button must only show in expanded Details:\n{frame}"
+        );
+        // Selecting another PR re-targets the button at its base.
+        app.detail_expanded = true;
+        app.selected = 1;
+        let frame = rendered_frame(&app, 80, 24);
+        assert!(
+            frame.contains("[ Update with release (u) ]"),
+            "button must name PR #43's base:\n{frame}"
+        );
+        assert!(
+            !frame.contains("[ Update with main (u) ]"),
+            "button must not still name PR #42's base:\n{frame}"
+        );
+    }
+
+    #[test]
+    fn update_with_base_button_keeps_line_count_in_sync_and_survives_tiny() {
+        let mut app = App::new(PathBuf::from("."));
+        app.prs = vec![actionable_pr()];
+        let collapsed = detail_line_count(&app);
+        app.detail_expanded = true;
+        assert_eq!(
+            detail_line_count(&app),
+            collapsed + 2,
+            "expanded Details adds exactly the open + update button lines at any width"
+        );
+        let frame = rendered_frame(&app, 80, 24);
+        assert!(
+            frame.contains("[ Update with main (u) ]"),
+            "button missing at 80x24:\n{frame}"
+        );
+
+        // Width tiers decide the label (long base_ref falls back to
+        // the short tier); the line always exists expanded.
+        let mut pr = actionable_pr();
+        pr.base_ref = "a-very-long-release-branch-name".into();
+        let texts = |width: usize| -> Vec<String> {
+            detail_lines(&app, &pr, width)
+                .iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect()
+        };
+        assert!(
+            texts(38).iter().any(|t| t == "[ Update (u) ]"),
+            "short tier missing at inner width 38: {:?}",
+            texts(38)
+        );
+        assert!(
+            !texts(38).iter().any(|t| t.contains("a-very-long")),
+            "full tier must not overflow inner width 38: {:?}",
+            texts(38)
+        );
+        assert!(
+            texts(16).iter().any(|t| t == "[ Update (u) ]"),
+            "short tier missing at inner width 16: {:?}",
+            texts(16)
+        );
+        assert_eq!(
+            texts(12).len(),
+            texts(38).len(),
+            "button line must exist (empty) even when no tier fits"
+        );
+        assert!(
+            !texts(12).iter().any(|t| t.contains("Update")),
+            "no tier fits at inner width 12: {:?}",
+            texts(12)
+        );
+        for (w, h) in [(40u16, 10u16), (24, 8), (120, 3)] {
+            let frame = rendered_frame(&app, w, h);
+            assert_eq!(
+                frame.lines().count(),
+                h as usize,
+                "tiny {w}x{h} must render"
             );
         }
     }

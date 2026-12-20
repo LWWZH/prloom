@@ -400,6 +400,39 @@ impl GithubClient {
             .ok_or_else(|| PrloomError::InvalidGitHubResponse("missing login".into()))
     }
 
+    /// Ask GitHub to merge the PR's base branch HEAD into its head
+    /// branch server-side (#17: the TUI equivalent of GitHub's
+    /// "Update branch" button). `expected_head_sha` makes the call
+    /// optimistic-concurrency safe: if the head moved since the
+    /// snapshot was fetched, GitHub rejects with 422 instead of
+    /// updating a PR the user is no longer looking at. No local
+    /// worktree/git path is involved, and nothing is ever written to
+    /// the base branch or force-pushed.
+    ///
+    /// Deliberately a single attempt, not `gh_json`: the gateway
+    /// retry loop is for idempotent reads, and re-sending this
+    /// mutating PUT with a now-stale `expected_head_sha` after a
+    /// lost response would only manufacture a confusing 422. The
+    /// 202 accept body may be empty, so no JSON is parsed here.
+    pub async fn update_pr_branch(&self, number: u64, expected_head_sha: &str) -> Result<()> {
+        let args = vec![
+            "api".into(),
+            "-X".into(),
+            "PUT".into(),
+            format!("repos/{}/pulls/{number}/update-branch", self.repo.full()),
+            "-f".into(),
+            format!("expected_head_sha={expected_head_sha}"),
+        ];
+        let out = self
+            .runner
+            .execute(&CommandSpec::new("gh", args).with_timeout(60))
+            .await?;
+        if out.success() {
+            return Ok(());
+        }
+        Err(classify_gh_error(&out.stderr, &out.stdout))
+    }
+
     async fn gh_json<T: for<'de> Deserialize<'de>>(&self, args: Vec<String>) -> Result<T> {
         // GitHub's GraphQL gateway intermittently returns 502/503/504
         // or truncated bodies for larger queries (live-measured on a
@@ -949,5 +982,86 @@ mod tests {
             classify_gh_error("HTTP 401 Bad credentials", ""),
             PrloomError::GitHubAuthenticationFailed
         ));
+    }
+
+    fn update_branch_client(runner: Arc<crate::command::fake::FakeRunner>) -> GithubClient {
+        GithubClient::new(runner, RepositoryId::new("github.com", "me", "repo"))
+    }
+
+    #[tokio::test]
+    async fn update_pr_branch_pins_put_endpoint_and_expected_sha() {
+        use crate::command::fake::FakeRunner;
+        use crate::command::CommandOutput;
+        let runner = Arc::new(FakeRunner::new());
+        // 202 accepts may carry an empty body; success must not
+        // depend on parsing any JSON back.
+        runner.on(
+            "gh",
+            CommandOutput {
+                code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+        );
+        let client = update_branch_client(runner.clone());
+        client
+            .update_pr_branch(42, "aaa111bbb222")
+            .await
+            .expect("exit-0 update-branch must succeed");
+        let calls = runner.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "exactly one request per activation");
+        assert_eq!(calls[0].program, "gh");
+        assert_eq!(
+            calls[0].args,
+            vec![
+                "api".to_string(),
+                "-X".to_string(),
+                "PUT".to_string(),
+                "repos/me/repo/pulls/42/update-branch".to_string(),
+                "-f".to_string(),
+                "expected_head_sha=aaa111bbb222".to_string(),
+            ],
+            "endpoint, method and expected-sha payload are pinned"
+        );
+        assert_eq!(calls[0].timeout_secs, 60);
+    }
+
+    #[tokio::test]
+    async fn update_pr_branch_failure_surfaces_gh_message_without_retry() {
+        use crate::command::fake::FakeRunner;
+        use crate::command::CommandOutput;
+        // 422 (head moved / conflict / already up to date) and 403
+        // (missing permission) keep GitHub's message; even a
+        // retryable-looking 502 is sent exactly once because this
+        // PUT mutates (see `update_pr_branch` docs).
+        for (stderr, needle) in [
+            ("gh: Head branch is out of sync (HTTP 422)", "422"),
+            ("gh: Resource not accessible (HTTP 403)", "403"),
+            ("HTTP 502: 502 Bad Gateway", "502"),
+        ] {
+            let runner = Arc::new(FakeRunner::new());
+            runner.on(
+                "gh",
+                CommandOutput {
+                    code: Some(1),
+                    stdout: String::new(),
+                    stderr: stderr.to_string(),
+                },
+            );
+            let client = update_branch_client(runner.clone());
+            let err = client
+                .update_pr_branch(42, "aaa111")
+                .await
+                .expect_err("non-zero gh exit must fail the update");
+            assert!(
+                err.to_string().contains(needle),
+                "error should carry GitHub's message ({needle}): {err}"
+            );
+            assert_eq!(
+                runner.calls.lock().unwrap().len(),
+                1,
+                "mutating PUT must not be retried ({stderr})"
+            );
+        }
     }
 }

@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Update selected PR with its base branch: press `u` on the Dashboard (or
+  the `[ Update with <base> (u) ]` button in the expanded Details pane)
+  to have GitHub merge the latest base HEAD into the PR's head branch
+  server-side — the equivalent of GitHub's "Update branch" button,
+  without leaving the TUI, spinning up a worktree, or burning a worker
+  round. The current head SHA is sent as a race check, a refresh follows
+  on success, and conflicts/already-up-to-date/head-moved/permission
+  failures are reported in the status bar and Logs. The update itself
+  dispatches nothing and touches no round counters, suppression,
+  episode, or settlement state.
 - Per-PR round-budget reset: press `R` on the Dashboard (or the
   `[ Reset rounds (R) ]` button in the expanded Details pane) to zero the
   selected PR's automatic/manual round counters and clear its

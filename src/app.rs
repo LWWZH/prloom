@@ -56,6 +56,16 @@ struct RevalMsg {
     result: std::result::Result<PullRequestSnapshot, String>,
 }
 
+/// Outcome of a spawned "update PR branch" request (#17). `base_ref`
+/// is captured at press time: by completion the user may have
+/// selected another PR (or a refresh replaced the snapshot), but
+/// feedback must still name the PR/base that was actually updated.
+struct BranchUpdateMsg {
+    number: u64,
+    base_ref: String,
+    result: std::result::Result<(), String>,
+}
+
 /// Preparation stages shown in the banner while startup runs as a
 /// spawned task. `RecoveringWorktrees` is only entered when a prior
 /// run left interrupted worker records to unregister.
@@ -166,6 +176,7 @@ fn is_action_key(code: KeyCode) -> bool {
             | KeyCode::Char('a')
             | KeyCode::Char('f')
             | KeyCode::Char('o')
+            | KeyCode::Char('u')
             | KeyCode::F(5)
     )
 }
@@ -345,6 +356,10 @@ pub struct App {
     pub viewport_width: u16,
     pub should_quit: bool,
     pub refresh_in_flight: bool,
+    /// PR number whose server-side "update branch" request (#17) is
+    /// in flight, if any. Singleton like `refresh_in_flight`: a
+    /// second `u` press is answered, not re-sent.
+    branch_update_in_flight: Option<u64>,
     /// Preparation progress, shared with the spawned prep task (Arc so
     /// the task can update it without borrowing App) and snapshotted
     /// by the banner renderer on each draw.
@@ -429,6 +444,7 @@ impl App {
             viewport_width: 80,
             should_quit: false,
             refresh_in_flight: false,
+            branch_update_in_flight: None,
             prep_progress: Arc::new(std::sync::Mutex::new(PrepProgress::new(
                 PrepStage::CheckingDeps,
             ))),
@@ -2099,6 +2115,167 @@ impl App {
         }
     }
 
+    /// Ask GitHub to merge the selected PR's base into its head
+    /// branch server-side (#17, the "Update branch" button). This
+    /// dispatches nothing and touches no bookkeeping: no round is
+    /// counted (that only happens on an actual backend spawn), no
+    /// budget/suppression/episode/settlement state changes, and no
+    /// state is saved. On accept the handler only kicks
+    /// `spawn_refresh`, so the new head flows through the normal
+    /// refresh-auto / revalidation / manual-`r` decisions behind
+    /// the single `decide()` gate. Guards answer with ⚠ + Logs and
+    /// make no API call (same feedback shapes as `R`).
+    fn update_selected_branch(&mut self, tx: &mpsc::UnboundedSender<BranchUpdateMsg>) {
+        // Clone out of `prs` first (same borrow pattern as
+        // `open_selected_pr`): the feedback paths mutate `self`.
+        let Some(pr) = self.selected_pr().cloned() else {
+            self.log_warn(None, "update with base refused: no PR selected");
+            self.set_status("⚠ No PR selected — nothing to update");
+            return;
+        };
+        let number = pr.number;
+        if !pr.is_open() {
+            self.log_warn(
+                Some(number),
+                format!("update with base refused for PR #{number}: PR is merged/closed"),
+            );
+            self.set_status(format!(
+                "⚠ PR #{number} is merged/closed — nothing to update"
+            ));
+            return;
+        }
+        if !pr.details_ok || pr.head_sha.is_empty() {
+            self.log_warn(
+                Some(number),
+                format!(
+                    "update with base refused for PR #{number}: details unavailable (display-only snapshot)"
+                ),
+            );
+            self.set_status(format!(
+                "⚠ PR #{number} details unavailable (display-only) — refresh (f) first"
+            ));
+            return;
+        }
+        if self.client.is_none() {
+            self.log_warn(
+                Some(number),
+                format!("update with base refused for PR #{number}: no GitHub client"),
+            );
+            self.set_status("⚠ No GitHub client (repository/deps problem) — update unavailable");
+            return;
+        }
+        if self.has_active_worker(number) {
+            self.log_warn(
+                Some(number),
+                format!(
+                    "update with base refused for PR #{number}: worker running/queued — retry after its outcome"
+                ),
+            );
+            self.set_status(format!(
+                "⚠ PR #{number} has a running/queued worker — update after its outcome"
+            ));
+            return;
+        }
+        if let Some(in_flight) = self.branch_update_in_flight {
+            self.log_warn(
+                Some(in_flight),
+                format!(
+                    "update with base refused for PR #{number}: update already in flight for PR #{in_flight}"
+                ),
+            );
+            self.set_status(format!(
+                "⚠ Already updating PR #{in_flight} with its base — wait for it to finish"
+            ));
+            return;
+        }
+        let base_ref = pr.base_ref.clone();
+        self.spawn_branch_update(number, base_ref.clone(), &pr.head_sha, tx);
+        self.set_status(format!("Updating PR #{number} with {base_ref}…"));
+    }
+
+    /// Spawn the short-lived `gh` update-branch call off the draw
+    /// loop (same shape as `spawn_refresh`); the outcome arrives on
+    /// the branch-update channel. Callers have already passed the
+    /// guards; this re-checks shutdown/client defensively.
+    fn spawn_branch_update(
+        &mut self,
+        number: u64,
+        base_ref: String,
+        head_sha: &str,
+        tx: &mpsc::UnboundedSender<BranchUpdateMsg>,
+    ) {
+        if self.shutting_down {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.branch_update_in_flight = Some(number);
+        let head_sha = head_sha.to_string();
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let result = client
+                .update_pr_branch(number, &head_sha)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BranchUpdateMsg {
+                number,
+                base_ref,
+                result,
+            });
+        });
+    }
+
+    fn handle_branch_update(
+        &mut self,
+        msg: BranchUpdateMsg,
+        refresh_tx: &mpsc::UnboundedSender<RefreshMsg>,
+    ) {
+        if self.branch_update_in_flight == Some(msg.number) {
+            self.branch_update_in_flight = None;
+        }
+        match msg.result {
+            Ok(()) => {
+                self.log_info(
+                    Some(msg.number),
+                    format!(
+                        "updated PR #{} with {} — refreshing",
+                        msg.number, msg.base_ref
+                    ),
+                );
+                self.set_status(format!(
+                    "PR #{} updated with {} — refreshing…",
+                    msg.number, msg.base_ref
+                ));
+                // Only a refresh: any dispatch for the new head must
+                // still pass every `decide()` gate on the normal
+                // refresh/revalidation paths.
+                self.spawn_refresh(refresh_tx);
+            }
+            Err(e) => {
+                self.log_error(
+                    Some(msg.number),
+                    format!(
+                        "failed to update PR #{} with {}: {e}",
+                        msg.number, msg.base_ref
+                    ),
+                );
+                // Status bar is one line: collapse GitHub's message
+                // (may arrive multi-line) and truncate by display
+                // width; Logs keep the full text above.
+                let summary =
+                    ui::truncate(&e.split_whitespace().collect::<Vec<_>>().join(" "), 100);
+                self.set_status(format!(
+                    "⚠ PR #{} update with {} failed: {summary} — see Logs",
+                    msg.number, msg.base_ref
+                ));
+            }
+        }
+    }
+
+    // One sender per spawned-task channel; bundling them would
+    // churn every forwarder for no behavioural gain.
+    #[allow(clippy::too_many_arguments)]
     async fn handle_key(
         &mut self,
         key: KeyEvent,
@@ -2107,6 +2284,7 @@ impl App {
         prep_tx: &mpsc::UnboundedSender<PrepMsg>,
         cleanup_tx: &mpsc::UnboundedSender<CleanupMsg>,
         worktree_tx: &mpsc::UnboundedSender<WorktreeScanMsg>,
+        branch_tx: &mpsc::UnboundedSender<BranchUpdateMsg>,
     ) {
         // Ctrl+C quits (raw mode delivers it as a key event, so the
         // terminal never raises SIGINT). Checked first so it works in
@@ -2180,7 +2358,8 @@ impl App {
                 | KeyCode::Char('a')
                 | KeyCode::Char('R')
                 | KeyCode::Char('f')
-                | KeyCode::Char('o') => {
+                | KeyCode::Char('o')
+                | KeyCode::Char('u') => {
                     self.set_status("unavailable — repository error (r retry · q quit)");
                 }
                 _ => {}
@@ -2254,7 +2433,7 @@ impl App {
             _ => {}
         }
         match self.tab {
-            Tab::Dashboard => self.handle_dashboard_key(key, reval_tx, refresh_tx),
+            Tab::Dashboard => self.handle_dashboard_key(key, reval_tx, refresh_tx, branch_tx),
             Tab::InProgress => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => {
                     self.worker_selected = self.worker_selected.saturating_sub(1);
@@ -2328,6 +2507,7 @@ impl App {
         key: KeyEvent,
         reval_tx: &mpsc::UnboundedSender<RevalMsg>,
         refresh_tx: &mpsc::UnboundedSender<RefreshMsg>,
+        branch_tx: &mpsc::UnboundedSender<BranchUpdateMsg>,
     ) {
         let len = self.filtered_prs().len();
         match key.code {
@@ -2389,6 +2569,10 @@ impl App {
                 self.set_status("refreshing…");
             }
             KeyCode::Char('o') => self.open_selected_pr(),
+            // `u` asks GitHub to merge the base into the selected
+            // PR's head server-side (#17). Dashboard-only, like `o`;
+            // in search mode it never reaches here (query text).
+            KeyCode::Char('u') => self.update_selected_branch(branch_tx),
             // Uppercase `R` resets the selected PR's round budget (#15);
             // lowercase `r` (manual resolve) is handled globally above.
             // Dashboard-only for now, matching `o`.
@@ -2458,6 +2642,7 @@ impl App {
         let (prep_tx, mut prep_rx) = mpsc::unbounded_channel::<PrepMsg>();
         let (cleanup_tx, mut cleanup_rx) = mpsc::unbounded_channel::<CleanupMsg>();
         let (worktree_tx, mut worktree_rx) = mpsc::unbounded_channel::<WorktreeScanMsg>();
+        let (branch_tx, mut branch_rx) = mpsc::unbounded_channel::<BranchUpdateMsg>();
 
         self.spawn_prep(&prep_tx);
 
@@ -2480,7 +2665,7 @@ impl App {
                     }
                 }
                 Some(key) = key_rx.recv() => {
-                    self.handle_key(key, &reval_tx, &refresh_tx, &prep_tx, &cleanup_tx, &worktree_tx).await;
+                    self.handle_key(key, &reval_tx, &refresh_tx, &prep_tx, &cleanup_tx, &worktree_tx, &branch_tx).await;
                 }
                 Some(ev) = worker_rx.recv() => {
                     self.handle_worker_event(ev);
@@ -2503,6 +2688,9 @@ impl App {
                 }
                 Some(msg) = worktree_rx.recv() => {
                     self.handle_worktree_scan(msg);
+                }
+                Some(msg) = branch_rx.recv() => {
+                    self.handle_branch_update(msg, &refresh_tx);
                 }
                 _ = tokio::time::sleep(Duration::from_millis(200)) => {
                     self.tick = self.tick.wrapping_add(1);
@@ -2709,6 +2897,7 @@ mod tests {
         let (prep_tx, _prep_rx) = mpsc::unbounded_channel();
         let (cleanup_tx, _cleanup_rx) = mpsc::unbounded_channel();
         let (worktree_tx, _worktree_rx) = mpsc::unbounded_channel();
+        let (branch_tx, _branch_rx) = mpsc::unbounded_channel();
         let key = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
         app.handle_key(
             key,
@@ -2717,6 +2906,7 @@ mod tests {
             &prep_tx,
             &cleanup_tx,
             &worktree_tx,
+            &branch_tx,
         )
         .await;
         assert!(app.should_quit, "Ctrl+C must quit even mid-search");
@@ -2741,6 +2931,7 @@ mod tests {
         let (prep_tx, _prep_rx) = mpsc::unbounded_channel();
         let (cleanup_tx, _cleanup_rx) = mpsc::unbounded_channel();
         let (worktree_tx, _worktree_rx) = mpsc::unbounded_channel();
+        let (branch_tx, _branch_rx) = mpsc::unbounded_channel();
         app.handle_key(
             KeyEvent::new(code, KeyModifiers::NONE),
             &reval_tx,
@@ -2748,6 +2939,7 @@ mod tests {
             &prep_tx,
             &cleanup_tx,
             &worktree_tx,
+            &branch_tx,
         )
         .await;
     }
@@ -3315,6 +3507,283 @@ mod tests {
         );
         assert_eq!(app.trackers[&42].auto_rounds_used, 3);
         assert_eq!(app.trackers[&42].phase, Phase::Exhausted);
+    }
+
+    fn update_test_app() -> (
+        App,
+        tempfile::TempDir,
+        Arc<crate::command::fake::FakeRunner>,
+    ) {
+        let (mut app, dir) = test_app();
+        let runner = Arc::new(crate::command::fake::FakeRunner::new());
+        runner.on("gh", crate::command::fake::FakeRunner::ok(""));
+        app.client = Some(Arc::new(GithubClient::new(
+            runner.clone(),
+            RepositoryId::new("github.com", "me", "repo"),
+        )));
+        (app, dir, runner)
+    }
+
+    #[tokio::test]
+    async fn dashboard_u_sets_in_flight_once_and_second_press_is_answered() {
+        let (mut app, _dir, _runner) = update_test_app();
+        app.prs = vec![crate::domain::test_support::base_pr()];
+        press_key(&mut app, KeyCode::Char('u')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("Updating PR #42 with main…")
+        );
+        assert_eq!(app.branch_update_in_flight, Some(42));
+        // Second press while pending: answered, not re-sent. The
+        // spawned task reports to press_key's dropped channel, so
+        // only the handler (driven directly in the tests below)
+        // can clear the flag — exactly like the real run loop.
+        press_key(&mut app, KeyCode::Char('u')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("⚠ Already updating PR #42 with its base — wait for it to finish")
+        );
+        assert_eq!(app.branch_update_in_flight, Some(42));
+        let entry = app.logs.back().expect("second press must be logged");
+        assert_eq!(entry.level, LogLevel::Warn);
+        assert!(
+            entry.message.contains("already in flight"),
+            "log should explain: {}",
+            entry.message
+        );
+    }
+
+    #[tokio::test]
+    async fn dashboard_u_guards_warn_without_api_call() {
+        // No PR selected.
+        let (mut app, _dir, runner) = update_test_app();
+        press_key(&mut app, KeyCode::Char('u')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("⚠ No PR selected — nothing to update")
+        );
+        assert_eq!(app.logs.back().expect("guard logged").level, LogLevel::Warn);
+        assert_eq!(app.branch_update_in_flight, None);
+        assert!(runner.calls.lock().unwrap().is_empty(), "no API call");
+
+        // Merged and closed snapshots.
+        for state in [PrState::Merged, PrState::Closed] {
+            let (mut app, _dir, runner) = update_test_app();
+            let mut pr = crate::domain::test_support::base_pr();
+            pr.state = state;
+            app.prs = vec![pr];
+            press_key(&mut app, KeyCode::Char('u')).await;
+            assert_eq!(
+                app.status_message.as_deref(),
+                Some("⚠ PR #42 is merged/closed — nothing to update"),
+                "{state:?}"
+            );
+            assert_eq!(app.branch_update_in_flight, None);
+            assert!(runner.calls.lock().unwrap().is_empty(), "no API call");
+        }
+
+        // Display-only snapshot (details fetch failed): head info
+        // may be missing/stale, so no optimistic-concurrency call.
+        let (mut app, _dir, runner) = update_test_app();
+        let mut pr = crate::domain::test_support::base_pr();
+        pr.details_ok = false;
+        app.prs = vec![pr];
+        press_key(&mut app, KeyCode::Char('u')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("⚠ PR #42 details unavailable (display-only) — refresh (f) first")
+        );
+        assert_eq!(app.branch_update_in_flight, None);
+        assert!(runner.calls.lock().unwrap().is_empty(), "no API call");
+
+        // No GitHub client (repository/deps problem).
+        let (mut app, _dir) = test_app();
+        app.prs = vec![crate::domain::test_support::base_pr()];
+        press_key(&mut app, KeyCode::Char('u')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("⚠ No GitHub client (repository/deps problem) — update unavailable")
+        );
+        assert_eq!(app.branch_update_in_flight, None);
+
+        // Running worker for this PR: an update would race its push.
+        let (mut app, _dir, runner) = update_test_app();
+        app.prs = vec![crate::domain::test_support::base_pr()];
+        app.workers
+            .push(test_worker(42, PathBuf::from("/data/worktrees/pr42-x")));
+        press_key(&mut app, KeyCode::Char('u')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("⚠ PR #42 has a running/queued worker — update after its outcome")
+        );
+        assert_eq!(app.branch_update_in_flight, None);
+        assert!(runner.calls.lock().unwrap().is_empty(), "no API call");
+
+        // Queued worker for this PR: same refusal, queue untouched.
+        let (mut app, _dir, runner) = update_test_app();
+        app.prs = vec![crate::domain::test_support::base_pr()];
+        app.queue.push(test_queued(42));
+        press_key(&mut app, KeyCode::Char('u')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("⚠ PR #42 has a running/queued worker — update after its outcome")
+        );
+        assert_eq!(app.branch_update_in_flight, None);
+        assert_eq!(app.queue.len(), 1);
+        assert!(runner.calls.lock().unwrap().is_empty(), "no API call");
+
+        // A running worker on a *different* PR does not block.
+        let (mut app, _dir, _runner) = update_test_app();
+        app.prs = vec![crate::domain::test_support::base_pr()];
+        app.workers
+            .push(test_worker(43, PathBuf::from("/data/worktrees/pr43-x")));
+        press_key(&mut app, KeyCode::Char('u')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("Updating PR #42 with main…")
+        );
+        assert_eq!(app.branch_update_in_flight, Some(42));
+    }
+
+    #[tokio::test]
+    async fn branch_update_success_refreshes_without_touching_bookkeeping() {
+        let (mut app, _dir, _runner) = update_test_app();
+        app.prs = vec![crate::domain::test_support::base_pr()];
+        app.settings.auto_resolve_enabled = true;
+        app.trackers.insert(42, exhausted_tracker(42));
+        app.branch_update_in_flight = Some(42);
+        let (refresh_tx, _refresh_rx) = mpsc::unbounded_channel();
+        app.handle_branch_update(
+            BranchUpdateMsg {
+                number: 42,
+                base_ref: "main".into(),
+                result: Ok(()),
+            },
+            &refresh_tx,
+        );
+        assert_eq!(app.branch_update_in_flight, None);
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("PR #42 updated with main — refreshing…")
+        );
+        let entry = app.logs.back().expect("success must be logged");
+        assert_eq!(entry.level, LogLevel::Info);
+        assert_eq!(entry.pr, Some(42));
+        assert!(
+            entry.message.contains("updated PR #42 with main"),
+            "log should name the update: {}",
+            entry.message
+        );
+        assert!(
+            app.refresh_in_flight,
+            "success must kick spawn_refresh so the new head is re-fetched"
+        );
+        // The update itself dispatches nothing and changes nothing,
+        // even with auto-resolve ON: dispatch still has to pass
+        // `decide()` on the refresh path.
+        assert!(app.queue.is_empty(), "update must not enqueue");
+        assert!(app.workers.is_empty(), "update must not start a worker");
+        let t = &app.trackers[&42];
+        assert_eq!(t.auto_rounds_used, 3);
+        assert_eq!(t.manual_extra_rounds, 2);
+        assert!(t.suppress_signature);
+        assert_eq!(t.last_signature.as_deref(), Some("aaa111|ci:x"));
+        assert_eq!(t.episode, 2);
+        assert_eq!(t.phase, Phase::Exhausted);
+        assert_eq!(t.last_dispatch_sha.as_deref(), Some("aaa111"));
+    }
+
+    #[tokio::test]
+    async fn branch_update_failure_warns_logs_and_allows_retry() {
+        let (mut app, _dir, _runner) = update_test_app();
+        app.prs = vec![crate::domain::test_support::base_pr()];
+        app.branch_update_in_flight = Some(42);
+        let (refresh_tx, _refresh_rx) = mpsc::unbounded_channel();
+        app.handle_branch_update(
+            BranchUpdateMsg {
+                number: 42,
+                base_ref: "main".into(),
+                result: Err("gh: Head branch is out of sync (HTTP 422)".into()),
+            },
+            &refresh_tx,
+        );
+        assert_eq!(app.branch_update_in_flight, None);
+        assert!(!app.refresh_in_flight, "failure must not kick a refresh");
+        let status = app.status_message.clone().expect("failure must set status");
+        assert!(
+            status.starts_with("⚠ PR #42 update with main failed:") && status.contains("422"),
+            "sticky status should carry GitHub's message: {status}"
+        );
+        let entry = app.logs.back().expect("failure must be logged");
+        assert_eq!(entry.level, LogLevel::Error);
+        assert_eq!(entry.pr, Some(42));
+        assert!(
+            entry.message.contains("422"),
+            "log should carry the full error: {}",
+            entry.message
+        );
+        // Retry is possible immediately after a failure.
+        press_key(&mut app, KeyCode::Char('u')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("Updating PR #42 with main…")
+        );
+        assert_eq!(app.branch_update_in_flight, Some(42));
+    }
+
+    #[tokio::test]
+    async fn u_key_in_guarded_states_sets_status_without_updating() {
+        assert!(is_action_key(KeyCode::Char('u')));
+        let (mut app, _dir, runner) = update_test_app();
+        app.prs = vec![crate::domain::test_support::base_pr()];
+
+        app.init_in_flight = true;
+        press_key(&mut app, KeyCode::Char('u')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("not ready — still preparing… (q to quit)")
+        );
+
+        app.init_in_flight = false;
+        app.help = true;
+        press_key(&mut app, KeyCode::Char('u')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("help open — press ? to close, then retry")
+        );
+
+        app.help = false;
+        app.shutting_down = true;
+        press_key(&mut app, KeyCode::Char('u')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("shutting down — actions unavailable (q again to force)")
+        );
+
+        app.shutting_down = false;
+        app.fatal_error = Some("no repo".into());
+        press_key(&mut app, KeyCode::Char('u')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("unavailable — repository error (r retry · q quit)"),
+            "fatal-error `u` must come from its explicit list, not is_action_key"
+        );
+
+        assert_eq!(app.branch_update_in_flight, None);
+        assert!(
+            runner.calls.lock().unwrap().is_empty(),
+            "guards must answer `u` without any API call"
+        );
+    }
+
+    #[tokio::test]
+    async fn u_in_search_mode_is_query_text() {
+        let (mut app, _dir) = test_app();
+        app.prs = vec![crate::domain::test_support::base_pr()];
+        app.search_active = true;
+        press_key(&mut app, KeyCode::Char('u')).await;
+        assert_eq!(app.search, "u");
+        assert_eq!(app.branch_update_in_flight, None);
     }
 
     #[tokio::test]

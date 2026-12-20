@@ -178,6 +178,14 @@ schema/rust-version notes); process details in `CONTRIBUTING.md`.
 - **Push safety:** always PR head repo+ref via transport-preserving `push_url`
   (`git/repository.rs`); never base branch, never force-push. Verdict is remote head SHA
   (`decide_outcome`), not the agent exit code.
+- **Update-with-base (`u`, #17) is not a dispatch path:** `GithubClient::update_pr_branch`
+  issues one `PUT …/pulls/{n}/update-branch` with the snapshot's `expected_head_sha`
+  (422 on head-moved/conflict/already-up-to-date) — single attempt, never via the
+  retrying `gh_json` (a mutating PUT must not be re-sent with a stale expected SHA, and
+  the 202 body may be empty). Guards (merged/closed, `details_ok=false`, worker
+  running/queued for the PR, update already in flight) answer ⚠ + Logs with no API
+  call; success only kicks `spawn_refresh` — no round counted, no
+  budget/suppression/episode/settlement state touched, `decide()` untouched.
 - **Shutdown/cleanup:** quit only via `request_quit` (`q`/Ctrl+C; never set `should_quit`
   directly; second quit forces). It cancels running workers, drops the queue, and waits for
   `Finished` up to `SHUTDOWN_GRACE` (30 s) before tree-killing `WorkerInfo.pid`s. Worktree
@@ -211,11 +219,12 @@ schema/rust-version notes); process details in `CONTRIBUTING.md`.
   clamps the effective selection does *not* reset it (the tick only caps it to the new
   total). Dashboard paging scrolls expanded
   Details instead of selection; Logs offset 0 = newest (Up *increases* it). Worker tail is
-  newest-last, capped at 60 — render from the end. Expanded Details carries two
+  newest-last, capped at 60 — render from the end. Expanded Details carries three
   keyboard-only button lines (`[ Open PR #N in browser (o) ]` for the selected PR;
-  `[ Reset rounds (R) ]` only with a tracker — there is no mouse capture anywhere):
-  both must stay counted by `detail_lines`/`detail_line_count`, with line-count-sync
-  and tiny-tier tests like the existing `*_button_*` ones.
+  `[ Update with <base> (u) ]` naming its `base_ref`, shown for every PR when
+  expanded; `[ Reset rounds (R) ]` only with a tracker — there is no mouse capture
+  anywhere): all must stay counted by `detail_lines`/`detail_line_count`, with
+  line-count-sync and tiny-tier tests like the existing `*_button_*` ones.
 
 ## State & testing
 
