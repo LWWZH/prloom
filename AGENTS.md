@@ -10,8 +10,8 @@ comments + tests as the spec.
 ```bash
 cargo fmt --check            # rustfmt (edition 2021)
 cargo check
-cargo test                   # in-module unit tests + tests/smoke.rs (binary-level, via CARGO_BIN_EXE_prloom)
-cargo test <name-substr>     # single test, e.g. cargo test settling_blocks
+cargo test --locked          # unit tests + tests/smoke.rs (binary, via CARGO_BIN_EXE_prloom); CI parity
+cargo test --locked <substr> # single test, e.g. cargo test --locked settling_blocks
 cargo clippy --all-targets --locked -- -D warnings   # CI parity; must stay warning-free
 cargo build --release        # target/release/prloom[.exe]; only app-specific arg is --cwd <repo> (plus standard --help/--version)
 ```
@@ -19,12 +19,13 @@ cargo build --release        # target/release/prloom[.exe]; only app-specific ar
 CI (`.github/workflows/ci.yml`) runs fmt (Linux only), clippy `-D warnings`, and tests on
 Ubuntu/Windows/macOS, plus a declared-version job on Ubuntu. No `rust-toolchain`/`opencode.json`
 in repo. Rust-version policy: **latest stable only** — `rust-version = "1.100"` and older Rust
-is unsupported (the locked deps would build on 1.88+, but the floor is deliberately latest; bump
-the pin in `Cargo.toml` + `ci.yml` together, and keep `rust-version` ≥ every locked dep's
-`rust_version` per `cargo metadata`). Treat 1.100 as the API ceiling regardless of your local
+is unsupported (locked deps' `rust_version`s sit lower but move with bumps — check
+`cargo metadata --format-version 1` and keep the floor ≥ the max; bump the pin in
+`Cargo.toml` + `ci.yml` together). Treat 1.100 as the API ceiling regardless of your local
 toolchain — new std APIs are usable only if they exist in the declared version; keep the pinned
-CI job green. Dependabot deliberately ignores the pinned `dtolnay/rust-toolchain@1.100` ref
-(it is a Rust version, not an action release) — don't remove that ignore. `Cargo.lock` is
+CI job green. Dependabot deliberately ignores the whole `dtolnay/rust-toolchain` action by
+name in `dependabot.yml` (covers both `@stable` and the `@1.100` MSRV pin — the latter is a
+Rust version, not an action release) — don't remove that ignore. `Cargo.lock` is
 committed (binary crate) and CI runs `--locked`: commit lock updates with dependency changes.
 Runtime externals
 (`git`, authenticated `gh` with `repo` scope, and the *selected* worker backend CLI —
@@ -37,7 +38,8 @@ or badge. Missing deps still start the TUI (banner + Logs) so the problem is ins
 Commits & releases: branch from `main` with conventional subjects (`feat:`, `fix:`, `docs:`,
 `chore(deps):`, …) — tagged-release notes are generated from commit subjects since the previous
 tag (`.github/workflows/release.yml`), so direct-to-main commits count too. A release tag
-`vX.Y.Z` must match `version` in `Cargo.toml` (bump both). Fill the PR template
+`vX.Y.Z` must match `version` in `Cargo.toml` (bump both yourself — `release.yml` does not
+check this). Fill the PR template
 (`.github/PULL_REQUEST_TEMPLATE.md`: summary, linked issue, testing, impact incl.
 schema/rust-version notes); process details in `CONTRIBUTING.md`.
 
@@ -69,13 +71,13 @@ schema/rust-version notes); process details in `CONTRIBUTING.md`.
   Backend cycling snapshots into `WorkerJob` at dispatch, so running workers keep their
   backend and toggling touches no budgets/dedup state. In `handle_key` the guard order is
   load-bearing (Ctrl+C → shutting_down → init_in_flight → search → cleanup modal →
-  fatal error, where `r` = retry discovery and `A`/`a`/`R`/`f`/`o` answer unavailable →
-  `C` → `?`/`q`/tabs → help → global `r`/`A` → tab handlers, where Dashboard-only `o`/`R`
+  fatal error, where `r` = retry discovery and `A`/`a`/`R`/`f`/`o`/`u` answer unavailable →
+  `C` → `?`/`q`/tabs → help → global `r`/`A` → tab handlers, where Dashboard-only `o`/`R`/`u`
   live); guards answer action
   keys with `set_status` (⚠ persists, info expires after `STATUS_INFO_TTL`) instead of dropping
   them, and in normal chrome feedback goes only in the status-bar row (`draw_status_bar`),
   never the header line (the fatal-error screen folds it into its own lines instead).
-  New action keys must join `is_action_key` (`r`/`R`/`A`/`a`/`f`/`o`/F5) — the
+  New action keys must join `is_action_key` (`r`/`R`/`A`/`a`/`f`/`o`/`u`/F5) — the
   shutting_down/init_in_flight/help guards key off it — *and* be added to the fatal-error
   guard's separate explicit list, which does not consult `is_action_key` (F5 is currently
   missing there and drops silently in that state); search intentionally treats action
@@ -92,6 +94,28 @@ schema/rust-version notes); process details in `CONTRIBUTING.md`.
   edits local counters, saves, then kicks `spawn_refresh` + `spawn_revalidations` so
   any dispatch still re-passes every `decide()` gate (AUTO-OFF, settling, and
   unwritable-head included). Never dispatch directly from a reset.
+- **Dashboard filters (#21) are single-select triage views, display-only:**
+  `App.active_filter: Filter` (default `AllPRs`, first-class — not an empty set);
+  `Space`/`n`/`h`/`i`/`c`/`w`/`v`/`m` select All/NeedsAttention/ChangesRequested/CiFailed/
+  Conflicted/Waiting/ReadyForReview/ReadyToMerge, re-pressing the active chip (or Space)
+  returns to AllPRs, and selection resets `selected` + `detail_scroll`. Removed keys
+  `p`/`d`/`g` fall through to the no-action status (Logs `p` is a separate handler); search
+  composes *after* the filter in `filtered_prs()`, and search-mode letters are query text.
+  Views overlap and never affect `evaluate()`/`decide()` dispatch. Semantics that bite:
+  ChangesRequested is current-head only (`has_current_request_changes`; old-SHA is
+  carry-over, a thread alone does not qualify); ReadyForReview = non-draft + non-actionable
+  + (ReviewRequired ∨ carry-over ∨ WaitingReReview); Waiting = pending ∨ unusual-terminal
+  ∨ mergeable UNKNOWN ∨ settling ∨ WaitingMerge/WaitingReReview; ReadyToMerge = non-draft +
+  details_ok + Mergeable + all current-head checks passing + non-actionable + decision ∉ {ReviewRequired,
+  ChangesRequested} + no carry-over + not settling (WaitingMerge allowed; Approved-or-none
+  counts — approximation, no branch-protection data). Adding/changing a chip touches,
+  together: `Filter` enum + `label()` (`app.rs`), `FILTERS[8]` order + `filter_label()`
+  short names (`ui/mod.rs`), the key map in `handle_dashboard_key`, `HELP_TEXT`'s chip line
+  (tests pin `Space/n/h/i/c/w/v/m…` and forbid numeric chip keys), and README. Chip counts
+  are `prs.iter().filter_matches` (listed PRs; ignore search), the narrow short labels are
+  chosen by *measured* `wide_w > width` (~145 cols at 1-digit counts, grows with digits and
+  search text — not a fixed cutoff), and `filters_h` (1 vs 2 rows) feeds dashboard
+  body/detail heights.
 - `github/client.rs` — all GitHub access via `gh` only (no own auth).
 - `worker/` — `backend.rs` is the argv table (`WorkerBackend::build_args`, `label`/
   `program`/`version_args`, cycle order, tolerant serde; per-backend argv pinned by tests
@@ -106,6 +130,9 @@ schema/rust-version notes); process details in `CONTRIBUTING.md`.
   selected-backend spawn, `kill_process_tree` (`taskkill /T`, defined here), and `app.rs`'s
   `spawn_platform_opener` (the `o`/browser action — an injectable `BrowserOpener` returning
   `io::Result` so failures surface as log + ⚠ status instead of being discarded).
+- `ui/mod.rs` is the entire UI in one file (all `draw_*`, `pr_status_label`, `HELP_TEXT`,
+  TestBackend layout tests) — there are no per-screen modules to hunt for. The remaining
+  `git/`, `persistence/`, `config/`, `logging/` modules are named by role in `main.rs`'s mod list.
 
 ## Hard-won facts (do not regress)
 
@@ -166,8 +193,47 @@ schema/rust-version notes); process details in `CONTRIBUTING.md`.
   (shared by `command.rs` and the executor) prefers `<program>.exe`, then explicit
   `.cmd`/`.bat` paths, else the bare name (spawn failure → uncounted `InfraFailed`);
   the executor whitespace-flattens the prompt **only** for batch-shim spawns.
+- **CI check classification (#18) — one source of truth:** `Check::classification()`
+  (`domain/mod.rs`) → `Pending | Passing | Failing | UnusualTerminal` is the *only*
+  derivation consumers (`evaluate()`, engine settlement, UI counts/labels/details) may use —
+  never re-derive pass/fail from raw `(status, conclusion)` pairs. Pending statuses dominate
+  any conclusion; Passing = SUCCESS/SKIPPED/NEUTRAL; Failing = FAILURE/TIMED_OUT/
+  STARTUP_FAILURE (StatusContext `ERROR` maps to Failure) is the only actionable class;
+  UnusualTerminal = ACTION_REQUIRED/CANCELLED/STALE, unknown/missing conclusion, or unknown
+  status — terminal, but never passing, never clean, never dispatched on.
+  `all_current_checks_terminal()` (the settlement gate) ≠ `all_current_checks_passing()`
+  (clean): gate-open only permits re-evaluation (a genuine failure beside an unusual check
+  can then dispatch), while clean settle in `decide()` additionally requires every current
+  check Passing (vacuously true on an empty rollup), Mergeable, and no carry-over. Preserve
+  raw values: `github/client.rs` sets `Check.raw_state` only for unrecognised/missing values
+  (`None` for recognised), `state_word()` renders `unknown: <raw>`, and
+  `App::note_unknown_check_states` logs each distinct raw once per run
+  (`seen_unknown_check_states`, run-scoped — call it at every new snapshot-apply site,
+  alongside refresh/revalidation). UI/engine precedence mirrors this — label: Settling >
+  Waiting phases > actionable > pending (`Waiting CI`) > dominant unusual
+  (`ACTION_REQUIRED > CANCELLED > STALE > unknown`) > mergeable-unknown; checks summary:
+  failing > pending > unusual (`!n/total`) > empty (`—0`, never `✓0`) > passing (summary
+  `✓` counts pure SUCCESS only, SKIPPED/NEUTRAL lumped as `○n`; Details glyphs distinguish
+  `○` skipped vs `◐` neutral) — and `status_style` must be
+  resolved from the *full* label before `short_status` shortening, or narrow rows lose their
+  colour. A new GitHub state/conclusion needs explicit placement in all of the above (never
+  squeezed into pass/fail), with table tests in domain/client/engine/UI.
+- **Needs Attention counts/labels (#20) must stay single-sourced:** the header count and
+  Dashboard tab badge both call `App::needs_attention_count()` — actionable evaluations
+  counted over *listed* `prs` only, never `evaluations.values()` (orphaned evaluations
+  diverge the two). Every PR-removal path must also drop its evaluation: refresh prunes via
+  `evaluations.retain(new_numbers)` (self-heals orphans) and closed-revalidation removes it
+  in `handle_revalidation`. `pr_status_label` (`ui/mod.rs`) is a *display-only mirror* of
+  `decide()`'s hard-gate order inside the actionable branch (after the Settling/
+  WaitingReReview/WaitingMerge early returns): details unavailable > head not writable
+  (incl. missing owner/repo) > budget exhausted — change gate order/names in `decide()` and
+  mirror them here (tests pin red-bold styling and the narrow `Attention` short form at
+  80-col/tiny sizes); never gate dispatch from label logic. Unusual-terminal-only PRs (e.g.
+  ACTION_REQUIRED) are Waiting, not Needs Attention.
 - **Settlement timeout is warn-only:** it logs once per episode but never opens the gate —
-  no dispatch (auto/manual) until new-head checks are terminal AND mergeable != UNKNOWN.
+  no dispatch (auto/manual) until `settlement_gate_open()`: every new-head check terminal
+  (UnusualTerminal counts as terminal *here*) AND mergeable != UNKNOWN. Gate-open ≠ clean
+  settle (see CI classification above).
 - **Worker prompt is contractually minimal + one-pass** (first line PR number + categories
   only, plus the static `ONE_PASS_SCOPE` suffix in `worker/prompt.rs`: fix in code, then
   exit — no CI/review waiting, commenting, thread replies, or label/body edits; Prloom's
@@ -182,10 +248,13 @@ schema/rust-version notes); process details in `CONTRIBUTING.md`.
   issues one `PUT …/pulls/{n}/update-branch` with the snapshot's `expected_head_sha`
   (422 on head-moved/conflict/already-up-to-date) — single attempt, never via the
   retrying `gh_json` (a mutating PUT must not be re-sent with a stale expected SHA, and
-  the 202 body may be empty). Guards (merged/closed, `details_ok=false`, worker
-  running/queued for the PR, update already in flight) answer ⚠ + Logs with no API
-  call; success only kicks `spawn_refresh` — no round counted, no
-  budget/suppression/episode/settlement state touched, `decide()` untouched.
+  the 202 body may be empty). Guards (merged/closed, `details_ok=false` or empty
+  `head_sha`, no GitHub client, worker running/queued for the PR, any update already in
+  flight — single-flight globally) answer ⚠ + Logs with no API call; `BranchUpdateMsg`
+  captures number + base_ref at press time, so completion feedback names the original
+  PR even if the selection/snapshot changed meanwhile. Success only kicks
+  `spawn_refresh` — no round counted, no budget/suppression/episode/settlement state
+  touched, `decide()` untouched.
 - **Shutdown/cleanup:** quit only via `request_quit` (`q`/Ctrl+C; never set `should_quit`
   directly; second quit forces). It cancels running workers, drops the queue, and waits for
   `Finished` up to `SHUTDOWN_GRACE` (30 s) before tree-killing `WorkerInfo.pid`s. Worktree
