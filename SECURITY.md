@@ -2,12 +2,12 @@
 
 ## Supported versions
 
-Prloom is pre-1.0. Security fixes land on the latest `0.1.x` release;
-older tags are not patched.
+Prloom is pre-1.0. Security fixes land on `main` and ship in the next
+release; older tags are not patched.
 
 | Version | Supported |
 |---|---|
-| 0.1.x (latest) | ✅ |
+| Latest release (currently `0.1.x`), plus unreleased `main` | ✅ |
 | older tags | ❌ |
 
 ## Reporting a vulnerability

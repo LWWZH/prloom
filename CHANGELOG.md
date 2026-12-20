@@ -26,6 +26,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Worktree cleanup no longer deletes trees inline: unregistering a
+  worktree is now registration-only (`git worktree remove` could stall
+  ~60s on large `node_modules` trees and fail mid-delete), tree deletion
+  runs in the retried background path, and failures are logged with the
+  real error to `logs/cleanup.log` instead of being silently dropped.
+- In Progress rows for running workers with long reason lists (many
+  failed checks) now always show the worker's status and duration; the
+  reasons/log segments truncate instead of pushing them off the row.
 - Dependabot no longer proposes bumping the pinned Rust toolchain
   (`dtolnay/rust-toolchain@<version>` in CI is a Rust version, not an
   action release).

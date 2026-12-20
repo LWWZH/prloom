@@ -33,7 +33,7 @@ cargo check
 cargo test                   # 131 in-module unit tests + tests/smoke.rs (2)
 cargo test <name-substr>     # single test, e.g. cargo test settling_blocks
 cargo clippy --all-targets   # must stay warning-free (CI denies warnings)
-cargo build --release        # target/release/prloom[.exe]; only arg is --cwd
+cargo build --release        # target/release/prloom[.exe]; only app-specific arg is --cwd <repo>
 ```
 
 CI (`.github/workflows/ci.yml`) runs fmt + clippy (`-D warnings`) + tests on

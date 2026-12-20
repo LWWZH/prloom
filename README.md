@@ -8,7 +8,8 @@ Track your own open GitHub PRs and dispatch isolated workers — using OpenCode
 by default, or Claude Code, Codex, or Copilot CLI if you select them — to fix
 actionable problems.
 
-**Status:** pre-1.0 (`0.1.x`) — APIs, settings, and state schema may change
+**Status:** pre-1.0 (latest release `0.1.0`; `main` is ahead of it with
+multi-backend workers) — APIs, settings, and state schema may change
 between minor releases.
 
 ## Contents
@@ -161,6 +162,27 @@ problem and exit cleanly.
 
 ## Build & run
 
+### Prebuilt binaries
+
+Download the archive for your platform from the
+[latest GitHub Release](https://github.com/LWWZH/prloom/releases/latest),
+extract it (each archive also contains `README.md`, `LICENSE`, and
+`CHANGELOG.md`), and run `prloom` (`prloom.exe` on Windows) from inside
+any cloned GitHub repository:
+
+| Platform | Archive |
+|---|---|
+| Linux (x86_64) | `prloom-x86_64-unknown-linux-gnu.tar.gz` |
+| Windows (x86_64) | `prloom-x86_64-pc-windows-msvc.zip` |
+| macOS (Apple Silicon) | `prloom-aarch64-apple-darwin.tar.gz` |
+
+Prebuilt binaries track tagged releases; `main` may be ahead of the
+latest release.
+
+### From source
+
+Requires the latest stable Rust (see [Development](#development)):
+
 ```bash
 cargo build --release
 # from inside any cloned GitHub repository:
@@ -258,8 +280,9 @@ GitHub wins over local memory.
 
 Requires the latest stable Rust (**1.100+**, edition 2021;
 `rust-version = "1.100"` in `Cargo.toml`, verified by a dedicated CI job).
-Prloom tracks latest stable only — older Rust versions are not supported,
-so bump `rust-version` (and the CI pin) with each Rust release you adopt:
+Prloom tracks latest stable only — older Rust versions are not supported.
+When adopting a newer Rust release, bump `rust-version` in `Cargo.toml`
+and the CI pin together.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines and
 testing gotchas. Commands:
