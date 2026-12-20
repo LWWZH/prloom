@@ -123,6 +123,25 @@ impl TrackerState {
         self.last_stop_reason = Some("waiting merge: episode complete".into());
     }
 
+    /// Explicit user reset of the current episode's round budget (#15):
+    /// fresh auto/manual counters and cleared same-signature suppression,
+    /// so Auto may retry the same head SHA + reasons — subject to every
+    /// `decide()` gate again. The episode number, dispatch history and
+    /// settlement state are kept; only `Phase::Exhausted` returns to
+    /// `Phase::Active` (all other phases untouched, `Settling` included),
+    /// and only its stale budget-exhausted stop reason is cleared with it
+    /// — other stop reasons (e.g. "pushed; settling") are kept.
+    pub fn reset_rounds(&mut self) {
+        self.auto_rounds_used = 0;
+        self.manual_extra_rounds = 0;
+        self.suppress_signature = false;
+        self.last_signature = None;
+        if self.phase == Phase::Exhausted {
+            self.phase = Phase::Active;
+            self.last_stop_reason = None;
+        }
+    }
+
     /// Record that the selected worker backend actually started (spec §9.4):
     /// only now does a round count. The first manual dispatch of an episode
     /// consumes auto budget; manual dispatches beyond the budget are counted separately
@@ -700,5 +719,183 @@ mod tests {
         ));
         assert_eq!(t.phase, Phase::WaitingMerge);
         assert!(t.episode_ended);
+    }
+
+    #[test]
+    fn reset_rounds_clears_budget_suppression_and_unexhausts() {
+        let now = Utc::now();
+        let mut t = TrackerState::new(42);
+        t.episode = 2;
+        t.auto_rounds_used = 3;
+        t.manual_extra_rounds = 2;
+        t.suppress_signature = true;
+        t.last_signature = Some("aaa111|ci:x".into());
+        t.last_dispatch_sha = Some("aaa111".into());
+        t.last_dispatch_reasons = vec!["ci:x".into()];
+        t.last_stop_reason = Some("auto round budget exhausted (3/3)".into());
+        t.phase = Phase::Exhausted;
+        t.settling_started_at = Some(now);
+        t.settling_new_sha = Some("bbb222".into());
+        t.reset_rounds();
+        assert_eq!(t.auto_rounds_used, 0);
+        assert_eq!(t.manual_extra_rounds, 0);
+        assert!(!t.suppress_signature);
+        assert_eq!(t.last_signature, None);
+        assert_eq!(t.last_stop_reason, None);
+        assert_eq!(t.phase, Phase::Active);
+        // Same episode, history and settlement fields preserved.
+        assert_eq!(t.episode, 2);
+        assert!(!t.episode_ended);
+        assert_eq!(t.last_dispatch_sha.as_deref(), Some("aaa111"));
+        assert_eq!(t.last_dispatch_reasons, vec!["ci:x".to_string()]);
+        assert_eq!(t.settling_started_at, Some(now));
+        assert_eq!(t.settling_new_sha.as_deref(), Some("bbb222"));
+    }
+
+    #[test]
+    fn reset_rounds_leaves_other_phases_untouched() {
+        for phase in [
+            Phase::Active,
+            Phase::Settling,
+            Phase::WaitingReReview,
+            Phase::WaitingMerge,
+            Phase::Merged,
+            Phase::Closed,
+        ] {
+            let mut t = TrackerState::new(42);
+            t.phase = phase;
+            t.auto_rounds_used = 3;
+            t.last_stop_reason = Some("keep me".into());
+            t.reset_rounds();
+            assert_eq!(t.phase, phase, "phase {phase:?} must be preserved");
+            assert_eq!(t.auto_rounds_used, 0);
+            assert_eq!(
+                t.last_stop_reason.as_deref(),
+                Some("keep me"),
+                "non-Exhausted phases keep their stop reason"
+            );
+        }
+    }
+
+    #[test]
+    fn reset_then_decide_auto_dispatches_same_signature_and_resuppresses() {
+        let now = Utc::now();
+        let pr = failing_pr();
+        let ev = evaluate(&pr, "me");
+        let mut t = TrackerState::new(42);
+        assert_eq!(
+            decide(&mut t, &pr, &ev, &ctx(now), DispatchSource::Auto),
+            Decision::Dispatch
+        );
+        let sig = dispatch_signature(&pr.head_sha, &ev.reasons);
+        t.record_round_started(DispatchSource::Auto, sig, &pr.head_sha, &ev.reasons, 3);
+        record_outcome(&mut t, &WorkerOutcome::NoChanges, now);
+        assert!(matches!(
+            decide(&mut t, &pr, &ev, &ctx(now), DispatchSource::Auto),
+            Decision::Wait(_)
+        ));
+        // Explicit user reset re-arms the same signature… (the phase is
+        // Active, not Exhausted, so the stop reason is kept as history)
+        t.reset_rounds();
+        assert_eq!(
+            t.last_stop_reason.as_deref(),
+            Some(WorkerOutcome::NoChanges.stop_reason().as_str())
+        );
+        assert_eq!(
+            decide(&mut t, &pr, &ev, &ctx(now), DispatchSource::Auto),
+            Decision::Dispatch
+        );
+        // …and the next no-change outcome suppresses it again.
+        let sig = dispatch_signature(&pr.head_sha, &ev.reasons);
+        t.record_round_started(DispatchSource::Auto, sig, &pr.head_sha, &ev.reasons, 3);
+        assert_eq!(t.auto_rounds_used, 1, "reset budget counts the new round");
+        record_outcome(&mut t, &WorkerOutcome::NoChanges, now);
+        assert!(matches!(
+            decide(&mut t, &pr, &ev, &ctx(now), DispatchSource::Auto),
+            Decision::Wait(_)
+        ));
+    }
+
+    #[test]
+    fn reset_does_not_clear_settlement_or_hard_gates() {
+        let now = Utc::now();
+        let mut t = TrackerState::new(42);
+        t.auto_rounds_used = 3;
+        t.phase = Phase::Exhausted;
+        t.reset_rounds();
+        // Settlement: preserved verbatim and still blocks both sources.
+        t.phase = Phase::Settling;
+        t.settling_started_at = Some(now);
+        t.settling_new_sha = Some("bbb222".into());
+        t.auto_rounds_used = 3;
+        let mut gated = failing_pr();
+        gated.checks[0].status = CheckStatus::NotCompleted;
+        gated.checks[0].conclusion = Conclusion::Unknown;
+        gated.mergeable = Mergeable::Unknown;
+        let ev_gated = evaluate(&gated, "me");
+        t.reset_rounds();
+        assert_eq!(t.phase, Phase::Settling);
+        assert_eq!(t.settling_started_at, Some(now));
+        assert_eq!(t.settling_new_sha.as_deref(), Some("bbb222"));
+        for source in [DispatchSource::Auto, DispatchSource::Manual] {
+            assert!(matches!(
+                decide(&mut t, &gated, &ev_gated, &ctx(now), source),
+                Decision::Wait(_)
+            ));
+        }
+        // Hard gates unchanged: fresh/details/writable/author/auto-off.
+        t.phase = Phase::Active;
+        let pr = failing_pr();
+        let ev = evaluate(&pr, "me");
+        t.reset_rounds();
+        let mut c = ctx(now);
+        c.fresh = false;
+        assert!(matches!(
+            decide(&mut t, &pr, &ev, &c, DispatchSource::Auto),
+            Decision::Wait(_)
+        ));
+        let mut c = ctx(now);
+        c.has_active_worker = true;
+        assert!(matches!(
+            decide(&mut t, &pr, &ev, &c, DispatchSource::Auto),
+            Decision::Wait(_)
+        ));
+        assert!(matches!(
+            decide(&mut t, &pr, &ev, &ctx_auto_off(now), DispatchSource::Auto),
+            Decision::Wait(_)
+        ));
+        let mut unwritable = failing_pr();
+        unwritable.head_can_push = false;
+        let ev_u = evaluate(&unwritable, "me");
+        assert!(matches!(
+            decide(&mut t, &unwritable, &ev_u, &ctx(now), DispatchSource::Auto),
+            Decision::Wait(_)
+        ));
+        let mut no_details = failing_pr();
+        no_details.details_ok = false;
+        let ev_d = evaluate(&no_details, "me");
+        assert!(matches!(
+            decide(&mut t, &no_details, &ev_d, &ctx(now), DispatchSource::Auto),
+            Decision::Wait(_)
+        ));
+        let mut others = failing_pr();
+        others.author = "someone-else".into();
+        let ev_o = evaluate(&others, "me");
+        for source in [DispatchSource::Auto, DispatchSource::Manual] {
+            assert!(matches!(
+                decide(&mut t, &others, &ev_o, &ctx(now), source),
+                Decision::Wait(_)
+            ));
+        }
+        // Manual against the restored budget counts as an auto round
+        // (first-manual rule), proving the budget really is fresh.
+        assert_eq!(
+            decide(&mut t, &pr, &ev, &ctx(now), DispatchSource::Manual),
+            Decision::Dispatch
+        );
+        let sig = dispatch_signature(&pr.head_sha, &ev.reasons);
+        t.record_round_started(DispatchSource::Manual, sig, &pr.head_sha, &ev.reasons, 3);
+        assert_eq!(t.auto_rounds_used, 1);
+        assert_eq!(t.manual_extra_rounds, 0);
     }
 }

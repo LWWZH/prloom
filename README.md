@@ -198,7 +198,7 @@ Four tabs — press `1`–`4`, or `Tab` / `Shift+Tab` to cycle:
 
 | Tab | Purpose |
 |---|---|
-| **Dashboard** (`1`) | Your open PRs, actionable ones first. Filter chips with counts (click-free toggles below), `/` search over number/title/head/base branch, `↑↓`/`j`/`k` select, `PgUp`/`PgDn` page, `Home`/`End` first/last, `Enter` expands/collapses Details (paging then scrolls the details pane instead of the selection), `f`/`F5` refresh, `o` open the PR in a browser (the expanded Details pane shows an `[ Open PR #N in browser (o) ]` button; success/failure is confirmed in the status bar, with failures also logged) |
+| **Dashboard** (`1`) | Your open PRs, actionable ones first. Filter chips with counts (click-free toggles below), `/` search over number/title/head/base branch, `↑↓`/`j`/`k` select, `PgUp`/`PgDn` page, `Home`/`End` first/last, `Enter` expands/collapses Details (paging then scrolls the details pane instead of the selection), `f`/`F5` refresh, `o` open the PR in a browser (the expanded Details pane shows an `[ Open PR #N in browser (o) ]` button; success/failure is confirmed in the status bar, with failures also logged), `R` resets the selected PR's round budget and same-signature suppression for the current episode (the expanded Details pane shows a `[ Reset rounds (R) ]` button; the reset itself dispatches nothing) |
 | **In Progress** (`2`) | Running and queued workers with round, source, stage, and duration; the latest worker output (`Enter` toggles compact/full tail); the Worktrees pane listing every Prloom-managed worktree as running / deleting / orphan / registered-but-missing. `↑↓` selects running workers first, then queued PRs; `x` (or `c`) cancels the selected entry |
 | **Logs** (`3`) | Newest-first in-app event log. `↑↓` scrolls (offset 0 = newest; `Home` = newest, `End` = oldest), `p` filters to the selected PR, `a` shows all |
 | **Settings** (`4`) | Adjustable settings (saved immediately) plus read-only repository, dependency, and data-path status |
@@ -208,6 +208,7 @@ Four tabs — press `1`–`4`, or `Tab` / `Shift+Tab` to cycle:
 | Key | Action |
 |---|---|
 | `r` | Manually resolve the selected PR (same gates as automatic dispatch; works on every tab) |
+| `R` | Reset the selected PR's round budget and same-signature suppression for the current episode (Dashboard only; also the `[ Reset rounds (R) ]` button in the expanded Details pane). Dispatches nothing by itself — the next automatic decision still passes every gate, and manual `r` afterwards counts against the restored budget |
 | `A` | Toggle auto-resolve (every tab; persisted; lowercase `a` is a Dashboard-only alias) |
 | `C` | Scan Prloom worktrees and, after a `y` confirmation, remove orphans and stale registrations (running workers are never touched; unfinished agent work in an orphan is lost) |
 | `?` / `Esc` | Toggle/close the in-app help (`↑↓`/`PgUp`/`PgDn` scroll it) |
@@ -332,7 +333,7 @@ serde/serde_json, clap, thiserror, chrono, unicode-width.
 | `STATE STALE` banner | The last `gh` poll failed — dispatch is paused by design. Check `gh auth status`, network, and rate limits in Logs. |
 | "head repository is not writable" | You lack write permission on the PR's head repository (common for forks); Prloom will never dispatch such a PR. |
 | Actionable PR never auto-queues | Auto-resolve is probably OFF — check the header banner, press `A` (or `a` on the Dashboard, or use Settings row 1), or press `r` to resolve manually. |
-| "budget exhausted" | The automatic rounds for this episode are used up. Press `r` for a manual extra round (still gated), or wait for the PR to settle clean (*Waiting Merge*), which ends the episode. |
+| "budget exhausted" | The automatic rounds for this episode are used up. Press `R` on the Dashboard (or the `[ Reset rounds (R) ]` button in the expanded Details pane) to reset this PR's counters and suppression for the current episode — automatic dispatch then resumes through the usual gates if auto-resolve is ON. Or press `r` for a manual extra round (still gated), or wait for the PR to settle clean (*Waiting Merge*), which ends the episode. |
 | Worker never starts, queue grows | Concurrency cap reached, or revalidation keeps failing/settling — see In Progress and Logs for the exact gate reason. |
 | Dependency shown as missing | Install `git` and `gh` (`gh auth login` for `gh` itself), plus the backend selected in Settings (row 6) — only that CLI is required. See the exact probe error in Logs/Settings. |
 | Selected backend CLI missing / not authenticated | Prloom never installs, authenticates, or reads keys/tokens for any backend — install the selected CLI (`opencode` / `claude` / `codex` / `copilot`) and log in with its own commands. A missing backend binary fails its spawn attempt as an uncounted infrastructure failure (no round counted, no suppression; later polls retry once the CLI is back). An expired/missing login instead surfaces as a worker that exits without pushing, which is counted and suppresses same-signature auto-redispatch. |

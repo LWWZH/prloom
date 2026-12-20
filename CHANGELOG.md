@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Per-PR round-budget reset: press `R` on the Dashboard (or the
+  `[ Reset rounds (R) ]` button in the expanded Details pane) to zero the
+  selected PR's automatic/manual round counters and clear its
+  same-signature suppression for the current episode, so automatic
+  dispatch can resume for a PR stuck at "budget exhausted" without
+  hand-editing state. The reset dispatches nothing by itself — the next
+  automatic decision still passes every gate, and settlement state is
+  never touched.
 - Pluggable worker backends: in addition to OpenCode (still the default),
   workers can now run under Claude Code, OpenAI Codex, or GitHub Copilot
   CLI, selected with the new persisted **Worker backend** setting

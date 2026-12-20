@@ -537,7 +537,7 @@ fn footer(app: &App, compact: bool) -> Paragraph<'_> {
     } else {
         match app.tab {
             Tab::Dashboard => (
-                "↑↓ select · PgUp/Dn page · Enter detail · r resolve · A/a auto · f refresh · o open · / search · 1-4 tabs · ? help · C cleanup · q quit",
+                "↑↓ · PgUp/Dn page · Enter detail · r resolve · R reset · A auto · f refresh · o open · / search · 1-4 · ? help · C cleanup · q quit",
                 "↑↓ · Enter detail · r · A/auto · f · / · ? · q",
             ),
             Tab::InProgress => (
@@ -1102,6 +1102,28 @@ fn detail_lines(app: &App, pr: &PullRequestSnapshot, width: usize) -> Vec<Line<'
             ),
             Style::default(),
         );
+        if app.detail_expanded {
+            // Labelled affordance for the `R` round reset (#15), shown
+            // whenever a tracker exists (not only once exhausted) so it
+            // is discoverable before it is needed. Every tier is still
+            // exactly one logical line (empty when nothing fits), so
+            // `detail_line_count` stays in sync with draw at any width.
+            let full = "[ Reset rounds (R) ]";
+            let label = if text_width(full) <= width {
+                full
+            } else if text_width("[ Reset (R) ]") <= width {
+                "[ Reset (R) ]"
+            } else {
+                ""
+            };
+            lines.push(Line::from(Span::styled(
+                truncate(label, width),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
         if let Some(r) = &t.last_stop_reason {
             push(
                 &mut lines,
@@ -1809,6 +1831,9 @@ preserved — turning it back ON resumes the same episode (and refreshes immedia
 
 Rounds: auto budget default 3 per episode. First manual dispatch counts toward it;
 manual extras beyond the budget are counted separately and never restore it.
+Press R on the Dashboard (button in expanded Details) to reset the selected PR's
+counters and same-signature suppression for the current episode; the next auto
+decision still passes every gate (fresh state, settlement, AUTO on/off).
 A round counts only once the selected worker CLI actually starts (Settings row 6). Same head SHA + same reasons
 never auto-redispatches after no-change/crash/cancel.
 
@@ -2247,6 +2272,10 @@ mod tests {
             HELP_TEXT.contains("Settings row 6"),
             "HELP_TEXT must point at the Worker backend setting:\n{HELP_TEXT}"
         );
+        assert!(
+            HELP_TEXT.contains("Press R on the Dashboard"),
+            "HELP_TEXT must document the round reset:\n{HELP_TEXT}"
+        );
     }
 
     #[test]
@@ -2390,6 +2419,163 @@ mod tests {
                 "tiny {w}x{h} must render"
             );
         }
+    }
+
+    fn exhausted_app() -> App {
+        let mut app = App::new(PathBuf::from("."));
+        app.prs = vec![actionable_pr()];
+        app.evaluations.insert(
+            42,
+            Evaluation {
+                reasons: vec![ActionableReason::Conflict],
+                carry_over: false,
+            },
+        );
+        let mut tracker = crate::tracking::engine::TrackerState::new(42);
+        tracker.auto_rounds_used = 3;
+        tracker.phase = crate::tracking::engine::Phase::Exhausted;
+        tracker.last_stop_reason = Some("auto round budget exhausted (3/3)".into());
+        app.trackers.insert(42, tracker);
+        app
+    }
+
+    #[test]
+    fn reset_rounds_button_shows_in_expanded_details_only_with_tracker() {
+        let mut app = exhausted_app();
+        app.detail_expanded = true;
+        app.detail_scroll = 10_000;
+        let frame = rendered_frame(&app, 80, 24);
+        assert!(
+            frame.contains("[ Reset rounds (R) ]"),
+            "reset button missing at 80x24:\n{frame}"
+        );
+        assert!(
+            frame.contains("auto rounds 3/3"),
+            "exhausted counters missing:\n{frame}"
+        );
+        // Collapsed Details preview carries no button.
+        app.detail_expanded = false;
+        app.detail_scroll = 0;
+        let frame = rendered_frame(&app, 80, 24);
+        assert!(
+            !frame.contains("[ Reset rounds (R) ]"),
+            "button must only show in expanded Details:\n{frame}"
+        );
+        // No tracker -> no episode line and no button, even expanded.
+        app.trackers.remove(&42);
+        app.detail_expanded = true;
+        app.detail_scroll = 10_000;
+        let frame = rendered_frame(&app, 80, 24);
+        assert!(
+            !frame.contains("[ Reset rounds (R) ]"),
+            "button must not show without a tracker:\n{frame}"
+        );
+        assert!(
+            !frame.contains("Episode 1"),
+            "episode line must not show without a tracker:\n{frame}"
+        );
+    }
+
+    #[test]
+    fn reset_rounds_button_keeps_line_count_in_sync_and_survives_tiny() {
+        let mut app = exhausted_app();
+        app.detail_expanded = true;
+        let expanded_no_tracker = {
+            app.trackers.remove(&42);
+            detail_line_count(&app)
+        };
+        let mut tracker = crate::tracking::engine::TrackerState::new(42);
+        tracker.auto_rounds_used = 3;
+        tracker.phase = crate::tracking::engine::Phase::Exhausted;
+        app.trackers.insert(42, tracker);
+        // With a tracker, expanded Details adds the episode line, the
+        // reset button line and the AUTO-off hint over the bare pane.
+        assert_eq!(detail_line_count(&app), expanded_no_tracker + 3);
+        // Collapsed drops both the open button and the reset button.
+        app.detail_expanded = false;
+        assert_eq!(detail_line_count(&app), expanded_no_tracker + 1);
+        app.detail_expanded = true;
+
+        // Width tiers decide the label; the line always exists expanded.
+        let pr = actionable_pr();
+        let texts = |width: usize| -> Vec<String> {
+            detail_lines(&app, &pr, width)
+                .iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect()
+        };
+        assert!(
+            texts(38).iter().any(|t| t == "[ Reset rounds (R) ]"),
+            "full tier missing at inner width 38: {:?}",
+            texts(38)
+        );
+        assert!(
+            texts(18).iter().any(|t| t == "[ Reset (R) ]"),
+            "short tier missing at inner width 18: {:?}",
+            texts(18)
+        );
+        assert_eq!(
+            texts(12).len(),
+            texts(38).len(),
+            "button line must exist (empty) even when no tier fits"
+        );
+        assert!(
+            !texts(12).iter().any(|t| t.contains("Reset")),
+            "no tier fits at inner width 12: {:?}",
+            texts(12)
+        );
+        for (w, h) in [(40u16, 10u16), (24, 8), (120, 3)] {
+            let frame = rendered_frame(&app, w, h);
+            assert_eq!(
+                frame.lines().count(),
+                h as usize,
+                "tiny {w}x{h} must render"
+            );
+        }
+        // Non-compact footer (the `R reset` hint fits at width >= 140).
+        for width in [140u16, 160] {
+            let frame = rendered_frame(&app, width, 40);
+            assert!(
+                frame.contains("R reset"),
+                "footer reset hint missing at {width}x40:\n{frame}"
+            );
+            assert!(
+                frame.contains("q quit"),
+                "footer tail must not clip at {width}x40:\n{frame}"
+            );
+            assert!(
+                frame.contains("PgUp/Dn page") && frame.contains("r resolve"),
+                "footer must keep its page/resolve wording at {width}x40:\n{frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn reset_rounds_flips_status_label_and_counters_in_frame() {
+        let mut app = exhausted_app();
+        app.detail_expanded = true;
+        app.detail_scroll = 10_000;
+        let frame = rendered_frame(&app, 80, 24);
+        assert!(
+            frame.contains("budget exhausted"),
+            "exhausted label missing before reset:\n{frame}"
+        );
+        assert!(frame.contains("auto rounds 3/3"), "before reset:\n{frame}");
+        app.trackers.get_mut(&42).unwrap().reset_rounds();
+        let frame = rendered_frame(&app, 80, 24);
+        assert!(
+            frame.contains("auto rounds 0/3"),
+            "reset counters missing:\n{frame}"
+        );
+        assert!(
+            !frame.contains("budget exhausted"),
+            "stale exhausted label/reason must be gone:\n{frame}"
+        );
     }
 
     #[test]
