@@ -5,9 +5,61 @@ use crate::tracking::engine::TrackerState;
 use crate::worker::backend::WorkerBackend;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const SCHEMA_VERSION: u32 = 1;
+
+/// The default GitHub host. Per-repo roots under this host omit the
+/// host segment (`<owner>/<repo>`); any other host (GitHub
+/// Enterprise) keeps it (`<host>/<owner>/<repo>`) so the same
+/// owner/repo on different hosts never collides (#19). Host
+/// comparison is case-insensitive; `RepositoryId` parsing and push
+/// URLs are unaffected — this is purely the on-disk layout.
+const DEFAULT_HOST: &str = "github.com";
+
+fn is_default_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case(DEFAULT_HOST)
+}
+
+/// New-layout per-repo root under `base` for `repo`.
+fn repo_root_under(base: &Path, repo: &RepositoryId) -> PathBuf {
+    if is_default_host(&repo.host) {
+        base.join(sanitize(&repo.owner)).join(sanitize(&repo.name))
+    } else {
+        base.join(sanitize(&repo.host))
+            .join(sanitize(&repo.owner))
+            .join(sanitize(&repo.name))
+    }
+}
+
+/// Pre-#19 per-repo root (host always present), for migration and
+/// the legacy worktree scan. `None` for non-default hosts, whose
+/// layout did not change. The parsed host spelling is preserved so
+/// the legacy directory is found as-is on case-sensitive filesystems.
+fn legacy_repo_root_under(base: &Path, repo: &RepositoryId) -> Option<PathBuf> {
+    if is_default_host(&repo.host) {
+        Some(
+            base.join(sanitize(&repo.host))
+                .join(sanitize(&repo.owner))
+                .join(sanitize(&repo.name)),
+        )
+    } else {
+        None
+    }
+}
+
+/// Outcome of [`Storage::migrate_state_from`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateMigration {
+    /// Legacy `state.json` was renamed into the new root.
+    Migrated,
+    /// Both a new and a legacy `state.json` exist; the new one wins
+    /// and the legacy root is left in place.
+    BothPresent,
+    /// Nothing to do (no legacy state, or new state already present
+    /// with no legacy file).
+    NothingToMigrate,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerRecord {
@@ -86,12 +138,13 @@ impl Storage {
         Self { root }
     }
     pub fn for_repo(repo: &RepositoryId) -> Self {
-        Self::new(
-            data_root()
-                .join(sanitize(&repo.host))
-                .join(sanitize(&repo.owner))
-                .join(sanitize(&repo.name)),
-        )
+        Self::new(repo_root_under(&data_root(), repo))
+    }
+    /// The pre-#19 root for `repo` (`<host>/<owner>/<repo>`), if the
+    /// layout changed for it (default host only). Used to migrate
+    /// `state.json` and to keep scanning legacy worktrees.
+    pub fn legacy_for_repo(repo: &RepositoryId) -> Option<Self> {
+        legacy_repo_root_under(&data_root(), repo).map(Self::new)
     }
     pub fn global() -> Self {
         Self::new(data_root())
@@ -104,6 +157,39 @@ impl Storage {
     }
     pub fn worktrees_dir(&self) -> PathBuf {
         self.root.join("worktrees")
+    }
+
+    /// One-time #19 migration: rename the legacy root's `state.json`
+    /// into this (new-layout) root. Only `state.json` moves — never
+    /// `worktrees/`, whose trees and git registrations
+    /// (`WorkerRecord.worktree_path`, admin `gitdir` files) hold
+    /// absolute legacy paths that startup recovery and the legacy
+    /// worktree scan still rely on. Legacy `logs/` likewise stays
+    /// put. New and legacy roots share `data_root()`, so the rename
+    /// is same-volume. Idempotent; `SCHEMA_VERSION` is unchanged.
+    pub fn migrate_state_from(&self, legacy: &Storage) -> Result<StateMigration> {
+        let new_path = self.state_path();
+        let legacy_path = legacy.state_path();
+        if new_path.exists() {
+            return Ok(if legacy_path.exists() {
+                StateMigration::BothPresent
+            } else {
+                StateMigration::NothingToMigrate
+            });
+        }
+        if !legacy_path.exists() {
+            return Ok(StateMigration::NothingToMigrate);
+        }
+        std::fs::create_dir_all(&self.root)
+            .map_err(|e| PrloomError::PersistenceFailed(e.to_string()))?;
+        std::fs::rename(&legacy_path, &new_path).map_err(|e| {
+            PrloomError::PersistenceFailed(format!(
+                "migrate state {} -> {}: {e}",
+                legacy_path.display(),
+                new_path.display()
+            ))
+        })?;
+        Ok(StateMigration::Migrated)
     }
 
     pub fn load(&self) -> Result<PersistedState> {
@@ -237,5 +323,161 @@ mod tests {
         let storage = Storage::new(dir.path().to_path_buf());
         let s = storage.load().unwrap();
         assert_eq!(s.settings, Settings::default());
+    }
+
+    fn repo(host: &str, owner: &str, name: &str) -> crate::domain::RepositoryId {
+        crate::domain::RepositoryId::new(host, owner, name)
+    }
+
+    #[test]
+    fn github_com_host_is_omitted_from_repo_root() {
+        let base = Path::new("/data");
+        assert_eq!(
+            repo_root_under(base, &repo("github.com", "LWWZH", "prloom")),
+            Path::new("/data").join("LWWZH").join("prloom")
+        );
+    }
+
+    #[test]
+    fn github_com_host_omission_is_case_insensitive() {
+        let base = Path::new("/data");
+        for host in ["GitHub.com", "GITHUB.COM", "gITHUB.cOm"] {
+            assert_eq!(
+                repo_root_under(base, &repo(host, "owner", "repo")),
+                Path::new("/data").join("owner").join("repo"),
+                "host {host} should be omitted"
+            );
+        }
+    }
+
+    #[test]
+    fn enterprise_host_is_kept_in_repo_root() {
+        let base = Path::new("/data");
+        assert_eq!(
+            repo_root_under(base, &repo("git.corp.example", "group", "repo")),
+            Path::new("/data")
+                .join("git.corp.example")
+                .join("group")
+                .join("repo")
+        );
+    }
+
+    #[test]
+    fn repo_root_sanitizes_segments_in_both_layouts() {
+        let base = Path::new("/data");
+        // Spaces/slashes in owner/host cannot smuggle extra depth.
+        assert_eq!(
+            repo_root_under(base, &repo("github.com", "my owner", "my/repo")),
+            Path::new("/data").join("my_owner").join("my_repo")
+        );
+        assert_eq!(
+            repo_root_under(base, &repo("git corp.example", "my owner", "repo")),
+            Path::new("/data")
+                .join("git_corp.example")
+                .join("my_owner")
+                .join("repo")
+        );
+    }
+
+    #[test]
+    fn legacy_root_exists_only_for_default_host() {
+        let base = Path::new("/data");
+        let legacy = legacy_repo_root_under(base, &repo("github.com", "owner", "repo"))
+            .expect("github.com keeps a legacy root");
+        assert_eq!(
+            legacy,
+            Path::new("/data")
+                .join("github.com")
+                .join("owner")
+                .join("repo")
+        );
+        assert_ne!(
+            legacy,
+            repo_root_under(base, &repo("github.com", "owner", "repo"))
+        );
+        // Case-insensitive default-host check; spelling preserved.
+        let legacy_mixed =
+            legacy_repo_root_under(base, &repo("GitHub.COM", "owner", "repo")).unwrap();
+        assert_eq!(
+            legacy_mixed,
+            Path::new("/data")
+                .join("GitHub.COM")
+                .join("owner")
+                .join("repo")
+        );
+        assert_eq!(
+            legacy_repo_root_under(base, &repo("git.corp.example", "owner", "repo")),
+            None
+        );
+    }
+
+    #[test]
+    fn migration_moves_state_only_when_new_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = Storage::new(dir.path().join("github.com").join("o").join("r"));
+        let new = Storage::new(dir.path().join("o").join("r"));
+        let mut state = PersistedState::default();
+        state.settings.worker_concurrency = 7;
+        let mut t = TrackerState::new(9);
+        t.auto_rounds_used = 2;
+        state.trackers.push(t);
+        legacy.save(&state).unwrap();
+        // Sentinels proving only state.json moves.
+        std::fs::create_dir_all(legacy.worktrees_dir().join("w1-pr9-1")).unwrap();
+        std::fs::create_dir_all(legacy.logs_dir()).unwrap();
+        std::fs::write(legacy.logs_dir().join("worker-w1.log"), "old").unwrap();
+
+        assert_eq!(
+            new.migrate_state_from(&legacy).unwrap(),
+            StateMigration::Migrated
+        );
+        assert!(!legacy.state_path().exists());
+        let loaded = new.load().unwrap();
+        assert_eq!(loaded.settings.worker_concurrency, 7);
+        assert_eq!(loaded.trackers.len(), 1);
+        assert_eq!(loaded.trackers[0].auto_rounds_used, 2);
+        assert!(legacy.worktrees_dir().join("w1-pr9-1").exists());
+        assert!(legacy.logs_dir().join("worker-w1.log").exists());
+        // Idempotent: a second run has nothing left to migrate.
+        assert_eq!(
+            new.migrate_state_from(&legacy).unwrap(),
+            StateMigration::NothingToMigrate
+        );
+    }
+
+    #[test]
+    fn migration_new_wins_when_both_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = Storage::new(dir.path().join("github.com").join("o").join("r"));
+        let new = Storage::new(dir.path().join("o").join("r"));
+        let mut legacy_state = PersistedState::default();
+        legacy_state.settings.worker_concurrency = 5;
+        let mut new_state = PersistedState::default();
+        new_state.settings.worker_concurrency = 9;
+        legacy.save(&legacy_state).unwrap();
+        new.save(&new_state).unwrap();
+
+        assert_eq!(
+            new.migrate_state_from(&legacy).unwrap(),
+            StateMigration::BothPresent
+        );
+        assert_eq!(new.load().unwrap().settings.worker_concurrency, 9);
+        assert!(
+            legacy.state_path().exists(),
+            "legacy file must be left untouched when the new root wins"
+        );
+        assert_eq!(legacy.load().unwrap().settings.worker_concurrency, 5);
+    }
+
+    #[test]
+    fn migration_noop_when_neither_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = Storage::new(dir.path().join("github.com").join("o").join("r"));
+        let new = Storage::new(dir.path().join("o").join("r"));
+        assert_eq!(
+            new.migrate_state_from(&legacy).unwrap(),
+            StateMigration::NothingToMigrate
+        );
+        assert!(!new.state_path().exists());
     }
 }

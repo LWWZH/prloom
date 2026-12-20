@@ -281,9 +281,13 @@ immediately) and are clamped to sane ranges on load:
 ## Data locations
 
 Per-repository state lives under
-`%LOCALAPPDATA%\Prloom\<host>\<owner>\<repo>\` on Windows
-(`~/.local/share/prloom/<host>/<owner>/<repo>/` elsewhere; if neither
-location is available, `./.prloom-data/<host>/<owner>/<repo>/` is used):
+`%LOCALAPPDATA%\Prloom\<owner>\<repo>\` on Windows
+(`~/.local/share/prloom/<owner>/<repo>/` elsewhere; if neither
+location is available, `./.prloom-data/<owner>/<repo>/` is used).
+The redundant `<host>` segment is omitted for the default host
+(`github.com`); for GitHub Enterprise hosts it is kept
+(`...\<host>\<owner>\<repo>\`) so the same owner/repo on different
+hosts never collides:
 
 - `state.json` — settings, episode/round counters, dispatch signatures, and
   the worker registry (written atomically via tmp+rename, schema-versioned)
@@ -296,6 +300,15 @@ interrupted workers are unregistered and cleaned up in the background (never
 resumed), and their signatures are marked suppressed so a restart can't
 tight-loop the same dispatch. PR state is always rebuilt from GitHub —
 GitHub wins over local memory.
+
+Upgrading from the older layout (`...\Prloom\github.com\<owner>\<repo>\`):
+the first run renames the legacy `state.json` into the new root (same
+schema — trackers and settings are preserved; if a new-layout state file
+already exists it wins). Legacy `logs/` and any leftover `worktrees/` are
+left in place on purpose — their absolute paths are still referenced by git
+registrations and interrupted-worker recovery — and they remain visible in
+the In Progress worktrees pane, removable with `C`. Delete the legacy
+directory by hand once it is empty.
 
 ## Development
 

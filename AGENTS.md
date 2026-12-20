@@ -228,8 +228,17 @@ schema/rust-version notes); process details in `CONTRIBUTING.md`.
 
 ## State & testing
 
-- State root: `%LOCALAPPDATA%\Prloom\<host>\<owner>\<repo>\` (else `~/.local/share/prloom/`,
-  else gitignored `./.prloom-data/`): `state.json` (atomic tmp+rename), `logs/`, `worktrees/`.
+- State root: `%LOCALAPPDATA%\Prloom\<owner>\<repo>\` (else `~/.local/share/prloom/`,
+  else gitignored `./.prloom-data/`); the `<host>` segment is omitted only for the
+  default host `github.com` (case-insensitive) and kept for GHES hosts, so
+  `Storage::for_repo` never collides across hosts (#19): `state.json` (atomic
+  tmp+rename), `logs/`, `worktrees/`. On upgrade, `try_discover` renames the legacy
+  `<host>/...` `state.json` into the new root (`Storage::migrate_state_from`, new
+  root wins, no `SCHEMA_VERSION` bump) and `spawn_worktree_scan` dual-scans the
+  legacy `worktrees/` until it's gone (best-effort: a legacy read error warns and
+  skips that root instead of failing the scan) — only `state.json` moves, never trees
+  (absolute registration/recovery paths). `no_hooks_dir` depth invariant is
+  `<root>/worktrees/<leaf>` in both layouts, pinned by test in `git/worktree.rs`.
   Corrupt state must error into Logs, never panic.
 - **New fields on any persisted struct (`Settings`, `TrackerState`, `PersistedState`,
   `WorkerRecord`) need `#[serde(default)]` matching `Default`** (named fn if default is

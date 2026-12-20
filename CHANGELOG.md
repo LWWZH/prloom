@@ -39,6 +39,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Per-repository data root drops the redundant `github.com` host segment
+  (`%LOCALAPPDATA%\Prloom\<owner>\<repo>\`; GitHub Enterprise hosts keep
+  `<host>` so roots never collide), and worker worktree leaves no longer
+  repeat the PR number (`w<seq>-pr<N>-<ts>`). On first run after upgrading,
+  the legacy `<host>` root's `state.json` is renamed into the new root
+  (schema unchanged — trackers and settings are preserved; a new-layout
+  state file wins if one already exists); legacy worktrees/logs stay in
+  place, remain visible in the worktrees pane, and can be removed with `C`.
 - Minimum Rust version raised to 1.100 (latest stable). Prloom now tracks
   latest stable only; older Rust versions are not supported.
 

@@ -31,6 +31,14 @@ async fn run_ok(
 /// inside some earlier worktree whose backing binary later vanished)
 /// must not be able to veto worktree creation with a non-zero exit
 /// after the checkout itself succeeded — live-verified failure mode.
+///
+/// Depth invariant: `dest` is always `<storage root>/worktrees/<leaf>`
+/// (the #19 host-segment drop happens above the storage root), so
+/// `dest.parent().parent()` is the storage root and the hooks dir is
+/// its `no-hooks/` sibling — pinned by
+/// `no_hooks_dir_is_sibling_of_worktrees_dir`. If worktrees ever move
+/// to a differently-shaped root, pass the hooks dir explicitly
+/// instead of deriving it here.
 fn no_hooks_dir(dest: &Path) -> PathBuf {
     let root = dest
         .parent()
@@ -713,6 +721,20 @@ mod tests {
         std::fs::set_permissions(&file, perms).unwrap();
         delete_worktree_dir(&root).unwrap();
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn no_hooks_dir_is_sibling_of_worktrees_dir() {
+        // dest = <storage root>/worktrees/<leaf> in both the new
+        // (<owner>/<repo>) and legacy (github.com/<owner>/<repo>)
+        // layouts — the depth below the storage root is unchanged.
+        for root in [
+            Path::new("/data/owner/repo"),
+            Path::new("/data/github.com/owner/repo"),
+        ] {
+            let dest = root.join("worktrees").join("w1-pr9-123");
+            assert_eq!(no_hooks_dir(&dest), root.join("no-hooks"));
+        }
     }
 
     #[test]

@@ -4,7 +4,7 @@ use crate::domain::*;
 use crate::git::repository::{check_dependencies, discover, push_url, DepsStatus, RepoDiscovery};
 use crate::github::client::{FetchProgress, GithubClient};
 use crate::logging::event::{dispatch_log_line, LogEntry, LogLevel};
-use crate::persistence::storage::{PersistedState, Storage, WorkerRecord};
+use crate::persistence::storage::{PersistedState, StateMigration, Storage, WorkerRecord};
 use crate::tracking::engine::*;
 use crate::ui::{self, Tab};
 use crate::worker::executor::{run_worker, WorkerEvent, WorkerJob};
@@ -215,11 +215,15 @@ fn spawn_platform_opener(url: &str) -> std::io::Result<()> {
 }
 
 struct WorktreeScanOutcome {
-    /// Top-level directories currently under the storage worktrees root.
+    /// Top-level directories currently under the scanned worktrees roots.
     disk: Vec<PathBuf>,
-    /// Git registrations under the storage root whose directory is gone.
+    /// Git registrations under a scanned root whose directory is gone.
     registered_missing: Vec<PathBuf>,
     registered_error: Option<String>,
+    /// First read error from a non-primary (legacy) root, if any.
+    /// Legacy roots are best-effort: their errors skip that root and
+    /// surface here as a warning instead of failing the whole scan.
+    legacy_scan_error: Option<String>,
     /// True when this scan was triggered by `C` to build the cleanup
     /// confirmation modal (rather than a periodic pane refresh).
     for_cleanup: bool,
@@ -955,10 +959,59 @@ impl App {
                 let repo_id = disc.repo.clone();
                 self.repo = Some(disc);
                 self.storage = Storage::for_repo(&repo_id);
+                // #19: one-time migration of the legacy (<host>/...)
+                // state.json into the new root before loading. Only
+                // state.json moves; legacy worktrees/logs stay put
+                // (scan + recovery still use their absolute paths).
+                let legacy_storage = Storage::legacy_for_repo(&repo_id);
+                let mut load_from_legacy = false;
+                if let Some(legacy) = &legacy_storage {
+                    match self.storage.migrate_state_from(legacy) {
+                        Ok(StateMigration::Migrated) => {
+                            self.log_info(
+                                None,
+                                format!(
+                                    "migrated state from legacy {} to {}",
+                                    legacy.state_path().display(),
+                                    self.storage.state_path().display()
+                                ),
+                            );
+                        }
+                        Ok(StateMigration::BothPresent) => {
+                            self.log_warn(
+                                None,
+                                format!(
+                                    "both new and legacy state files exist; using {} (legacy {} left in place)",
+                                    self.storage.state_path().display(),
+                                    legacy.state_path().display()
+                                ),
+                            );
+                        }
+                        Ok(StateMigration::NothingToMigrate) => {}
+                        Err(e) => {
+                            self.log_warn(
+                                None,
+                                format!(
+                                    "legacy state migration failed ({e}); loading legacy state for this run, next save writes {}",
+                                    self.storage.state_path().display()
+                                ),
+                            );
+                            load_from_legacy = true;
+                        }
+                    }
+                }
                 // Recovery: load episode/dedup state; clean orphan worktrees;
                 // never resume old dispatch intent.
                 self.set_prep_stage(PrepStage::LoadingState);
-                match self.storage.load() {
+                let load_result = if load_from_legacy {
+                    legacy_storage
+                        .as_ref()
+                        .expect("load_from_legacy implies a legacy storage")
+                        .load()
+                } else {
+                    self.storage.load()
+                };
+                match load_result {
                     Ok(state) => {
                         self.settings = state.settings;
                         for t in state.trackers {
@@ -1089,6 +1142,64 @@ impl App {
         });
     }
 
+    /// Worktree roots the scan covers: the current storage root
+    /// plus, for default-host repos, the pre-#19 legacy root so old
+    /// orphan trees and registrations stay visible (and
+    /// `C`-cleanable) after the layout migration. The legacy root
+    /// contributes nothing once its directory is gone (read_dir
+    /// NotFound → empty), so dual scanning self-retires.
+    fn worktree_scan_roots(&self) -> Vec<PathBuf> {
+        let mut roots = vec![self.storage.worktrees_dir()];
+        if let Some(repo) = self.repo.as_ref() {
+            if let Some(legacy) = Storage::legacy_for_repo(&repo.repo) {
+                let legacy_dir = legacy.worktrees_dir();
+                if !roots.contains(&legacy_dir) {
+                    roots.push(legacy_dir);
+                }
+            }
+        }
+        roots
+    }
+
+    /// Read top-level dirs under each scanned root. The first root
+    /// is the current storage root: a non-`NotFound` read error
+    /// there fails the scan (pre-#19 behavior). Later roots are the
+    /// transitional legacy root, which is best-effort: a read error
+    /// skips that root and is returned as the warning string
+    /// instead of failing the whole scan, so a broken legacy dir
+    /// cannot block scanning/cleanup of the current root.
+    /// `NotFound` (root gone — the normal post-migration state)
+    /// contributes nothing on any root.
+    fn scan_disk_roots(
+        roots: &[PathBuf],
+    ) -> std::result::Result<(Vec<PathBuf>, Option<String>), String> {
+        let mut disk: Vec<PathBuf> = Vec::new();
+        let mut legacy_error: Option<String> = None;
+        for (idx, root) in roots.iter().enumerate() {
+            match std::fs::read_dir(root) {
+                Ok(entries) => {
+                    disk.extend(
+                        entries
+                            .filter_map(|e| e.ok())
+                            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                            .map(|e| e.path()),
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    let msg = format!("read {}: {e}", root.display());
+                    if idx == 0 {
+                        return Err(msg);
+                    }
+                    if legacy_error.is_none() {
+                        legacy_error = Some(msg);
+                    }
+                }
+            }
+        }
+        Ok((disk, legacy_error))
+    }
+
     /// Spawn a background scan of Prloom worktrees: top-level dirs
     /// on disk plus git registrations under the storage root whose
     /// directory is gone. Never runs in the draw loop.
@@ -1107,23 +1218,15 @@ impl App {
             return;
         }
         let repo_root = self.repo.as_ref().map(|r| r.root.clone()).unwrap();
-        let root = self.storage.worktrees_dir();
+        let roots = self.worktree_scan_roots();
         let runner = self.runner.clone();
         let tx = tx.clone();
         self.worktree_scan_in_flight = true;
         tokio::spawn(async move {
-            let disk = match std::fs::read_dir(&root) {
-                Ok(entries) => entries
-                    .filter_map(|e| e.ok())
-                    .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-                    .map(|e| e.path())
-                    .collect::<Vec<_>>(),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+            let (disk, legacy_scan_error) = match Self::scan_disk_roots(&roots) {
+                Ok(v) => v,
                 Err(e) => {
-                    let _ = tx.send(WorktreeScanMsg::Failed(format!(
-                        "read {}: {e}",
-                        root.display()
-                    )));
+                    let _ = tx.send(WorktreeScanMsg::Failed(e));
                     return;
                 }
             };
@@ -1133,7 +1236,9 @@ impl App {
                         let missing = regs
                             .into_iter()
                             .map(|r| r.path)
-                            .filter(|p| p.starts_with(&root) && !disk.contains(p))
+                            .filter(|p| {
+                                roots.iter().any(|root| p.starts_with(root)) && !disk.contains(p)
+                            })
                             .collect();
                         (missing, None)
                     }
@@ -1143,6 +1248,7 @@ impl App {
                 disk,
                 registered_missing,
                 registered_error,
+                legacy_scan_error,
                 for_cleanup,
             })));
         });
@@ -1168,6 +1274,12 @@ impl App {
                     self.log_warn(
                         None,
                         format!("git worktree list failed (registrations unavailable): {e}"),
+                    );
+                }
+                if let Some(e) = &out.legacy_scan_error {
+                    self.log_warn(
+                        None,
+                        format!("legacy worktree root unreadable, skipped: {e}"),
                     );
                 }
                 if out.for_cleanup && !self.shutting_down {
@@ -1551,10 +1663,10 @@ impl App {
         let wid = format!("w{}-pr{}", self.worker_seq, pr.number);
         let signature = dispatch_signature(&pr.head_sha, &ev.reasons);
         let stamp = Utc::now().timestamp();
-        let worktree_path = self
-            .storage
-            .worktrees_dir()
-            .join(format!("pr{}-{}-{stamp}", pr.number, wid));
+        // Leaf is `{wid}-{stamp}` (w{seq}-pr{N}-{ts}): `wid` already
+        // embeds the PR number, and the seq keeps same-second
+        // dispatches distinct (#19).
+        let worktree_path = self.storage.worktrees_dir().join(format!("{wid}-{stamp}"));
         let log_path = self.storage.logs_dir().join(format!("worker-{wid}.log"));
         let tracker_round = self
             .trackers
@@ -2919,6 +3031,131 @@ mod tests {
 
         let cands = app.cleanup_candidates();
         assert_eq!(cands, vec![orphan, missing]);
+    }
+
+    fn app_with_repo(host: &str) -> (App, tempfile::TempDir) {
+        let (mut app, dir) = test_app();
+        app.repo = Some(RepoDiscovery {
+            root: PathBuf::from("/repo"),
+            remote_name: "origin".into(),
+            remote_url: format!("https://{host}/me/repo.git"),
+            repo: RepositoryId::new(host, "me", "repo"),
+        });
+        (app, dir)
+    }
+
+    #[test]
+    fn scan_roots_cover_legacy_for_github_com_only() {
+        // Path computation only (legacy_for_repo reads data_root);
+        // no filesystem access happens here.
+        let (app, _dir) = app_with_repo("github.com");
+        let roots = app.worktree_scan_roots();
+        assert_eq!(roots.len(), 2);
+        assert_eq!(roots[0], app.storage.worktrees_dir());
+        assert!(roots[1].ends_with(
+            Path::new("github.com")
+                .join("me")
+                .join("repo")
+                .join("worktrees")
+        ));
+
+        let (ghes_app, _ghes_dir) = app_with_repo("git.corp.example");
+        assert_eq!(ghes_app.worktree_scan_roots().len(), 1);
+    }
+
+    #[test]
+    fn legacy_root_orphans_are_cleanup_candidates() {
+        let (mut app, _dir) = app_with_repo("github.com");
+        let roots = app.worktree_scan_roots();
+        let legacy_orphan = roots[1].join("w9-pr3-111");
+        let legacy_running = roots[1].join("w8-pr4-222");
+        app.disk_worktrees = vec![legacy_orphan.clone(), legacy_running.clone()];
+        app.workers.push(test_worker(4, legacy_running.clone()));
+
+        let rows = app.worktree_rows();
+        assert!(rows
+            .iter()
+            .any(|r| r.path == legacy_orphan && r.kind == WorktreeKind::Orphan));
+        assert!(rows.iter().any(|r| r.path == legacy_running
+            && matches!(r.kind, WorktreeKind::Running { pr_number: 4, .. })));
+        assert_eq!(app.cleanup_candidates(), vec![legacy_orphan]);
+    }
+
+    #[test]
+    fn scan_disk_roots_merges_roots_and_skips_missing_legacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("primary");
+        let legacy = dir.path().join("legacy");
+        std::fs::create_dir_all(primary.join("w1")).unwrap();
+        std::fs::create_dir_all(legacy.join("w2")).unwrap();
+        std::fs::write(primary.join("a-file"), "x").unwrap();
+
+        let (disk, legacy_error) =
+            App::scan_disk_roots(&[primary.clone(), legacy.clone()]).unwrap();
+        assert_eq!(legacy_error, None);
+        assert!(disk.contains(&primary.join("w1")));
+        assert!(disk.contains(&legacy.join("w2")));
+        assert!(!disk.contains(&primary.join("a-file")));
+
+        // Missing legacy root (post-migration normal state): empty, no warning.
+        let missing = dir.path().join("gone");
+        let (disk, legacy_error) = App::scan_disk_roots(&[primary.clone(), missing]).unwrap();
+        assert_eq!(legacy_error, None);
+        assert_eq!(disk, vec![primary.join("w1")]);
+    }
+
+    #[test]
+    fn scan_disk_roots_primary_error_fails_but_legacy_error_only_warns() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary_file = dir.path().join("primary-file");
+        std::fs::write(&primary_file, "not a dir").unwrap();
+        let primary = dir.path().join("primary");
+        std::fs::create_dir_all(primary.join("w1")).unwrap();
+        let legacy_file = dir.path().join("legacy-file");
+        std::fs::write(&legacy_file, "not a dir").unwrap();
+
+        // Primary root unreadable → whole scan fails (pre-#19 behavior).
+        assert!(App::scan_disk_roots(&[primary_file, legacy_file.clone()]).is_err());
+
+        // Legacy root unreadable → primary results kept, warning returned.
+        let (disk, legacy_error) =
+            App::scan_disk_roots(&[primary.clone(), legacy_file.clone()]).unwrap();
+        assert_eq!(disk, vec![primary.join("w1")]);
+        let warning = legacy_error.expect("legacy error should surface as a warning");
+        assert!(
+            warning.contains(&legacy_file.display().to_string()),
+            "warning should name the legacy root: {warning}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatched_leaf_is_wid_plus_stamp_without_duplicated_pr() {
+        use crate::domain::test_support::base_pr;
+        let (mut app, _dir) = test_app();
+        // Hermetic: start_worker spawns a worker task; keep it on
+        // FakeRunner like the backend-snapshot test below.
+        app.runner = Arc::new(crate::command::fake::FakeRunner::new());
+        let pr = base_pr();
+        let ev = evaluate(&pr, "me");
+        let (worker_tx, _worker_rx) = mpsc::unbounded_channel();
+        app.start_worker(pr, ev, DispatchSource::Manual, &worker_tx);
+        let leaf = app.workers[0]
+            .worktree_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        // wid is w1-pr42 (first dispatch in a fresh App); the leaf
+        // must be `{wid}-{stamp}`, not `pr42-{wid}-{stamp}`.
+        assert!(
+            leaf.starts_with("w1-pr42-") && !leaf.starts_with("pr42-"),
+            "unexpected leaf {leaf}"
+        );
+        let stamp = leaf.rsplit('-').next().unwrap();
+        assert!(
+            !stamp.is_empty() && stamp.bytes().all(|b| b.is_ascii_digit()),
+            "leaf {leaf} should end in a unix timestamp"
+        );
     }
 
     #[tokio::test]
