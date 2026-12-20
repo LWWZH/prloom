@@ -7,8 +7,10 @@
 //! Claude Code's, Codex's, and Copilot CLI's were finalised in
 //! #9, #10, and #11 respectively (see their `build_args` arms);
 //! the per-backend tests here pin every shape so amendments are
-//! deliberate, reviewed changes. Only OpenCode is live-verified
-//! today (the other backends' live QA rows are tracked in #12).
+//! deliberate, reviewed changes. Acceptance for the non-OpenCode
+//! backends is code-only (#13): live smoke/QA was waived, so only
+//! OpenCode is live-verified; the other three are covered by the
+//! pinning tests here plus the shared backend-generic lifecycle.
 //! Windows `.cmd`-shim installs of any backend only receive a
 //! whitespace-flattened prompt (see the executor).
 

@@ -118,8 +118,10 @@ or badge. Missing deps still start the TUI (banner + Logs) so the problem is ins
   --output-format json --no-auto-update --disable-builtin-mcps --deny-tool
   'shell(git push)'`; no `--trust-folder` (PR-branch hooks/MCP/plugins stay unloaded),
   no `--assisted-approval`; accepted residual — the shell tool can still run `gh`
-  write subcommands (scope suffix is advisory for every backend). Only OpenCode is
-  live-verified so far; live QA rows for the other three are tracked in #12.
+  write subcommands (scope suffix is advisory for every backend). Live smoke/QA for
+  the non-OpenCode backends was waived under #13 (code-only acceptance): only OpenCode
+  is live-verified; the other three are pinned by tests in `backend.rs` over the
+  shared backend-generic lifecycle.
 - **Windows backend shims (#8 spike):** bare `.cmd` names do not spawn (CreateProcess
   PATH search skips them), `cmd.exe /C` truncates a multi-line prompt at the first
   newline, and an explicit `.cmd` path rejects multi-line args. `resolve_program`
