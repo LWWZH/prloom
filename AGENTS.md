@@ -12,8 +12,8 @@ cargo fmt --check            # rustfmt (edition 2021)
 cargo check
 cargo test                   # in-module unit tests + tests/smoke.rs (binary-level, via CARGO_BIN_EXE_prloom)
 cargo test <name-substr>     # single test, e.g. cargo test settling_blocks
-cargo clippy --all-targets   # must stay warning-free
-cargo build --release        # target/release/prloom[.exe]; only CLI arg is --cwd <repo>
+cargo clippy --all-targets --locked -- -D warnings   # CI parity; must stay warning-free
+cargo build --release        # target/release/prloom[.exe]; only app-specific arg is --cwd <repo> (plus standard --help/--version)
 ```
 
 CI (`.github/workflows/ci.yml`) runs fmt (Linux only), clippy `-D warnings`, and tests on
@@ -69,10 +69,29 @@ schema/rust-version notes); process details in `CONTRIBUTING.md`.
   Backend cycling snapshots into `WorkerJob` at dispatch, so running workers keep their
   backend and toggling touches no budgets/dedup state. In `handle_key` the guard order is
   load-bearing (Ctrl+C → shutting_down → init_in_flight → search → cleanup modal →
-  fatal error, where `r` = retry
-  discovery → `C` → `?`/`q`/tabs → help → global `r`/`A` → tab handlers); guards answer action
+  fatal error, where `r` = retry discovery and `A`/`a`/`R`/`f`/`o` answer unavailable →
+  `C` → `?`/`q`/tabs → help → global `r`/`A` → tab handlers, where Dashboard-only `o`/`R`
+  live); guards answer action
   keys with `set_status` (⚠ persists, info expires after `STATUS_INFO_TTL`) instead of dropping
-  them, and feedback goes only in the status-bar row (`draw_status_bar`), never the header line.
+  them, and in normal chrome feedback goes only in the status-bar row (`draw_status_bar`),
+  never the header line (the fatal-error screen folds it into its own lines instead).
+  New action keys must join `is_action_key` (`r`/`R`/`A`/`a`/`f`/`o`/F5) — the
+  shutting_down/init_in_flight/help guards key off it — *and* be added to the fatal-error
+  guard's separate explicit list, which does not consult `is_action_key` (F5 is currently
+  missing there and drops silently in that state); search intentionally treats action
+  characters as query text. Also update `HELP_TEXT` (`ui/mod.rs`; tests pin its wording)
+  and the README TUI guide in the same change.
+- **Round-budget reset** (`R`, Dashboard-only — lowercase `r` is the global manual
+  resolve): `TrackerState::reset_rounds()` (`tracking/engine.rs`) zeroes auto/manual
+  counters, clears `suppress_signature`/`last_signature`, and returns only
+  `Exhausted → Active` (clearing only its budget-exhausted stop reason); episode,
+  history, and settlement state (`Settling` included) are untouched. The app side
+  (`reset_selected_rounds`) refuses with ⚠ + log when there is no PR selected, no
+  tracker, the PR is merged/closed, the episode ended (`WaitingMerge`), or a worker
+  is running/queued; it never creates a tracker and is not freshness-gated — it only
+  edits local counters, saves, then kicks `spawn_refresh` + `spawn_revalidations` so
+  any dispatch still re-passes every `decide()` gate (AUTO-OFF, settling, and
+  unwritable-head included). Never dispatch directly from a reset.
 - `github/client.rs` — all GitHub access via `gh` only (no own auth).
 - `worker/` — `backend.rs` is the argv table (`WorkerBackend::build_args`, `label`/
   `program`/`version_args`, cycle order, tolerant serde; per-backend argv pinned by tests
@@ -84,22 +103,28 @@ schema/rust-version notes); process details in `CONTRIBUTING.md`.
   is untouched by it; the backend is snapshotted from Settings at dispatch.
 - `command.rs` — only place *short-lived* commands spawn (`CommandRunner`; `FakeRunner` for
   tests, keyed by exact program name only — no per-arg/cwd variation). Exceptions: executor's
-  selected-backend spawn, `kill_process_tree` (`taskkill /T`), `app.rs` browser openers.
+  selected-backend spawn, `kill_process_tree` (`taskkill /T`, defined here), and `app.rs`'s
+  `spawn_platform_opener` (the `o`/browser action — an injectable `BrowserOpener` returning
+  `io::Result` so failures surface as log + ⚠ status instead of being discarded).
 
 ## Hard-won facts (do not regress)
 
 - **GraphQL gateway flakes (502/503/504, truncated bodies) on heavy queries** (64-PR repo
   measured). Bulk refresh uses three split list queries (A required; B/checks degrade) merged
   by PR number + **batched details (8 PRs/request, `detail_query_batch`)**, retrying transient
-  errors 3× (`is_retryable_gateway_error`; auth not retried). Don't reintroduce a mega-query
-  or one-PR-per-request details in the bulk path (targeted `fetch_pr` revalidation is the
+  errors for up to 3 attempts total (`is_retryable_gateway_error` also matches rate-limit,
+  connection-reset, and timed-out; auth not retried — and an exit-0 truncated body is *not*
+  retried, since the retry predicate is only consulted on non-success exit). Don't reintroduce a
+  mega-query or one-PR-per-request details in the bulk path (targeted `fetch_pr` revalidation is the
   exception). Failed/missing B/checks/details degrade a row to `details_ok=false`
   (display-only, never dispatched); A failing fails the poll → stale. Threads/permissions
   exist only in the GraphQL detail (`gh pr list --json` has none).
 - **Repo hooks can veto worktree creation** (vanished `post-checkout` binary → exit 127 after
-  a complete checkout). Prloom git mutations pass `-c core.hooksPath=<empty dir>`
-  (`no_hooks_args`, `git/worktree.rs`) and verify HEAD (with `FETCH_HEAD` fallback) instead of
-  trusting exit codes. The worker agent's own commits still run repo hooks.
+  a complete checkout). Only `worktree add` (incl. its `FETCH_HEAD` fallback) and Prloom's
+  fallback commit pass `-c core.hooksPath=<empty dir>` (`no_hooks_args`, `git/worktree.rs`) —
+  fetch, `add -A`, and prune do not; and HEAD is verified (with `FETCH_HEAD` fallback) only
+  after a *failed* add, while a successful exit is trusted as-is. The worker agent's own
+  commits still run repo hooks.
 - **Worktree deletion is slow/locking:** interrupted adds stay `locked` ("initializing");
   `node_modules` trees exceed MAX_PATH (verbatim `\\?\` deletion), and pnpm files are often
   read-only or transiently locked by AV (delete retries with backoff + readonly-clearing).
@@ -108,8 +133,11 @@ schema/rust-version notes); process details in `CONTRIBUTING.md`.
   — never `git worktree remove`, which deletes the tree inline and was killed at its 60s
   runner timeout mid-delete (live-verified ~60s stall before `Finished`, then background
   delete failing on the remains; the error was also collapsed to a bool and lost). Delete
-  the tree in retried `spawn_blocking` background (`logs/cleanup.log`;
-  `WorktreeDeleted { error }` after `Finished`). Scan matching uses `Path` equality (git
+  the tree off-loop in retried `spawn_blocking` background, logged to `logs/cleanup.log` —
+  but via two different paths: worker rounds report `WorktreeDeleted { error }` (after
+  `Finished`, app-side logged), while startup recovery (detached spawn) and interactive
+  cleanup (awaited sequentially in the cleanup task) use `delete_worktree_dir_logged` with
+  no `WorktreeDeleted` event. Scan matching uses `Path` equality (git
   emits `C:/…`, Prloom `C:\…`, equal as paths) — don't string-compare.
 - **Round counting:** only an actual selected-backend spawn counts (`RoundStarted` →
   `record_round_started`), identically for all four backends. Worktree/spawn failures
@@ -153,9 +181,11 @@ schema/rust-version notes); process details in `CONTRIBUTING.md`.
 - **Shutdown/cleanup:** quit only via `request_quit` (`q`/Ctrl+C; never set `should_quit`
   directly; second quit forces). It cancels running workers, drops the queue, and waits for
   `Finished` up to `SHUTDOWN_GRACE` (30 s) before tree-killing `WorkerInfo.pid`s. Worktree
-  pane rows come from a cached async scan merged with live workers (`worktree_rows()`) —
-  never disk in draw. Uppercase `C` (lowercase `c` = Conflict filter/cancel alias) scans
-  `for_cleanup` then needs `y` (any other key cancels the modal); candidates are Orphan +
+  pane rows come from a cached async scan merged with live workers and `pending_deletes`
+  (shown as Deleting, overriding Orphan) in `worktree_rows()` — never disk in draw.
+  Uppercase `C` (lowercase `c` = Conflict filter/cancel alias) scans
+  `for_cleanup` then needs `y`/`Y`/`Enter` (any other key cancels the modal, `q` included);
+  candidates are Orphan +
   RegisteredMissing only, re-filtered at execute time against running + `pending_deletes`.
 - **Startup:** dashboard renders from frame 1; prep (deps → discover → recovery → auth) runs
   on a scratch `App` sharing the `prep_progress` Arc, merged via `apply_prep_outcome` (a
@@ -164,17 +194,28 @@ schema/rust-version notes); process details in `CONTRIBUTING.md`.
   or slow recovery with inline deletion. Quit before discovery must not `save_state()`
   (run loop guards saves with `repo.is_some()`; global root would be clobbered).
 - **UI traps:** measure/truncate/wrap with `text_width()` (`unicode-width`; CJK = 2), never
-  `len()`/`chars().count()`. Compact chrome below h<30/w<100–140; non-compact header needs
-  **4 rows** (3 clipped line 2: Refresh/AUTO/Deps); status-bar row always present; PR rows
-  drop columns by width so status/checks survive 80×24. The `checking_deps` guard is
+  `len()`/`chars().count()`. Compact chrome is three separate predicates — header
+  `h<30||w<100`, footer `h<30||w<140`, banner height `h<30` only; non-compact header needs
+  **4 rows** (3 clipped line 2: Refresh/AUTO/Deps); status-bar row always present in normal
+  chrome (the fatal-error screen replaces it wholesale and folds the status message into its
+  own lines); PR rows drop columns by width so status/checks survive 80×24. The `checking_deps` guard is
   duplicated in `header()`/`tab_bar()` to suppress false MISSING/badges while probing — keep
-  in sync. Scrolling: `PAGE_STEP=10` is a constant; `End` sets sentinels (10_000 help/details)
-  that the tick's `clamp_scrolls()` and draw's `max_offset` normalize — keep
+  in sync. Scrolling: `PAGE_STEP=10` is a constant; `End` sentinels differ per pane
+  (10_000 help/details, `usize::MAX` In Progress — normalized by the tick's inline
+  worker-selection clamp and by `selection_index()`, *not* by `clamp_scrolls()`, which only
+  covers help/detail/log scroll, while Logs `End` sets `log_view_len()` directly) and the
+  tick's `clamp_scrolls()` and draw's `max_offset` normalize the help/detail/log ones — keep
   `help_total_lines()`/`detail_line_count()` in sync with draw, pre-wrap Help via
   `wrap_to_lines` (ratatui Paragraph wrap+scroll strands the last lines), and reset
-  `detail_scroll` on selection/search/filter change. Dashboard paging scrolls expanded
+  `detail_scroll` in the keyboard selection/search/filter handlers — note a refresh that
+  clamps the effective selection does *not* reset it (the tick only caps it to the new
+  total). Dashboard paging scrolls expanded
   Details instead of selection; Logs offset 0 = newest (Up *increases* it). Worker tail is
-  newest-last, capped at 60 — render from the end.
+  newest-last, capped at 60 — render from the end. Expanded Details carries two
+  keyboard-only button lines (`[ Open PR #N in browser (o) ]` for the selected PR;
+  `[ Reset rounds (R) ]` only with a tracker — there is no mouse capture anywhere):
+  both must stay counted by `detail_lines`/`detail_line_count`, with line-count-sync
+  and tiny-tier tests like the existing `*_button_*` ones.
 
 ## State & testing
 
@@ -188,7 +229,9 @@ schema/rust-version notes); process details in `CONTRIBUTING.md`.
   hand-edited values on load/adjust.
 - Test without network: `tracking::engine` + `domain::test_support`; commands via
   `FakeRunner`. `app.rs` key/adjust tests must use `test_app()` (tempdir `Storage` — keep the
-  `TempDir` alive) + `press_key`, else `save_state()` writes real `%LOCALAPPDATA%` state. UI
+  `TempDir` alive) + `press_key`, else `save_state()` writes real `%LOCALAPPDATA%` state, and
+  any test pressing `o` must first install `stub_opener(app, fail)` or it really launches a
+  browser (the default `browser_opener` is `spawn_platform_opener`). UI
   layout tests use `rendered_frame`/`rendered_row` (TestBackend) — assert at 80×24 and tiny
   sizes. Integration tests get only the binary (`CARGO_BIN_EXE_prloom`); new modules go in
   `main.rs` (binary crate, no lib). If smoke tests fail with `Os { code: 3, NotFound }` after
