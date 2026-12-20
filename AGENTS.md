@@ -10,7 +10,7 @@ comments + tests as the spec.
 ```bash
 cargo fmt --check            # rustfmt (edition 2021)
 cargo check
-cargo test                   # 131 in-module unit tests + tests/smoke.rs (2, via CARGO_BIN_EXE_prloom)
+cargo test                   # in-module unit tests + tests/smoke.rs (binary-level, via CARGO_BIN_EXE_prloom)
 cargo test <name-substr>     # single test, e.g. cargo test settling_blocks
 cargo clippy --all-targets   # must stay warning-free
 cargo build --release        # target/release/prloom[.exe]; only CLI arg is --cwd <repo>
@@ -21,8 +21,11 @@ Ubuntu/Windows/macOS, plus a declared-version job on Ubuntu. No `rust-toolchain`
 in repo. Rust-version policy: **latest stable only** — `rust-version = "1.100"` and older Rust
 is unsupported (the locked deps would build on 1.88+, but the floor is deliberately latest; bump
 the pin in `Cargo.toml` + `ci.yml` together, and keep `rust-version` ≥ every locked dep's
-`rust_version` per `cargo metadata`). The dev toolchain is 1.100.1, matching the floor, so new
-std APIs are usable only if they exist in the declared version — keep the pinned CI job green.
+`rust_version` per `cargo metadata`). Treat 1.100 as the API ceiling regardless of your local
+toolchain — new std APIs are usable only if they exist in the declared version; keep the pinned
+CI job green. Dependabot deliberately ignores the pinned `dtolnay/rust-toolchain@1.100` ref
+(it is a Rust version, not an action release) — don't remove that ignore. `Cargo.lock` is
+committed (binary crate) and CI runs `--locked`: commit lock updates with dependency changes.
 Runtime externals
 (`git`, authenticated `gh` with `repo` scope, and the *selected* worker backend CLI —
 `opencode`/`claude`/`codex`/`copilot`, each with its own login) are not
@@ -30,6 +33,13 @@ installed/authenticated by the app, and Prloom reads/stores/logs no backend keys
 tokens. All four backends are probed at startup prep so switching is instant, but
 only the selected one gates `required_present` — unselected missing CLIs never warn
 or badge. Missing deps still start the TUI (banner + Logs) so the problem is inspectable.
+
+Commits & releases: branch from `main` with conventional subjects (`feat:`, `fix:`, `docs:`,
+`chore(deps):`, …) — tagged-release notes are generated from commit subjects since the previous
+tag (`.github/workflows/release.yml`), so direct-to-main commits count too. A release tag
+`vX.Y.Z` must match `version` in `Cargo.toml` (bump both). Fill the PR template
+(`.github/PULL_REQUEST_TEMPLATE.md`: summary, linked issue, testing, impact incl.
+schema/rust-version notes); process details in `CONTRIBUTING.md`.
 
 ## Architecture
 
