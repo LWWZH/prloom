@@ -756,6 +756,12 @@ fn status_style(status: &str) -> Style {
         Style::default()
             .fg(Color::Yellow)
             .add_modifier(Modifier::BOLD)
+    } else if status == "Waiting CI action" || status.starts_with("CI ") {
+        // Unusual-terminal labels (CI cancelled/stale/unknown): needs
+        // human/rerun attention, but never dispatchable.
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD)
     } else if status.starts_with("Mergeable") {
         Style::default()
             .fg(Color::Green)
@@ -780,6 +786,14 @@ fn short_status(status: &str) -> &str {
         "Merge wait"
     } else if status == "Waiting CI" {
         "Waiting CI"
+    } else if status == "Waiting CI action" {
+        "Action req"
+    } else if status == "CI cancelled" {
+        "Cancelled"
+    } else if status == "CI stale" {
+        "Stale"
+    } else if status == "CI unknown" {
+        "CI unknown"
     } else if status.starts_with("Waiting (mergeable") {
         "Waiting?"
     } else {
@@ -805,13 +819,34 @@ fn review_short(r: ReviewDecision) -> (&'static str, Style) {
 fn pr_row(app: &App, pr: &PullRequestSnapshot, width: usize) -> Line<'static> {
     let tracker = app.trackers.get(&pr.number);
     let status_full = pr_status_label(app, pr);
+    // Style from the *full* label: the short forms below ("Cancelled",
+    // "Stale", …) don't match `status_style`'s prefixes and would fall
+    // through to the dark-gray default at narrow widths.
+    let resolved_style = status_style(&status_full);
     let status = if width < 84 {
         short_status(&status_full).to_string()
     } else {
         status_full
     };
     let failed = pr.failed_current_checks().len();
-    let total = pr.current_checks().count();
+    let current: Vec<&Check> = pr.current_checks().collect();
+    let total = current.len();
+    let unusual = pr.unusual_current_checks().len();
+    let passed = current
+        .iter()
+        .filter(|c| c.classification() == CheckClass::Passing)
+        .count();
+    let succeeded = current
+        .iter()
+        .filter(|c| {
+            c.classification() == CheckClass::Passing && c.conclusion == Conclusion::Success
+        })
+        .count();
+    let other_passing = passed - succeeded;
+    // Precedence: failing > pending > unusual-terminal > empty >
+    // passing. `✓` means every counted check genuinely succeeded —
+    // skipped/neutral get their own `○` marker, unusual checks a
+    // yellow `!` count, and an empty rollup `—0`, never `✓0`.
     let (checks, checks_style) = if failed > 0 {
         (
             format!("✗{failed}/{total}"),
@@ -819,6 +854,25 @@ fn pr_row(app: &App, pr: &PullRequestSnapshot, width: usize) -> Line<'static> {
         )
     } else if pr.has_pending_current_checks() {
         (format!("…{total}"), Style::default().fg(Color::Yellow))
+    } else if unusual > 0 {
+        (
+            format!("!{unusual}/{total}"),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if total == 0 {
+        ("—0".to_string(), Style::default().fg(Color::DarkGray))
+    } else if other_passing > 0 && succeeded == 0 {
+        (
+            format!("○{other_passing}"),
+            Style::default().fg(Color::Green),
+        )
+    } else if other_passing > 0 {
+        (
+            format!("✓{succeeded}/○{other_passing}"),
+            Style::default().fg(Color::Green),
+        )
     } else {
         (format!("✓{total}"), Style::default().fg(Color::Green))
     };
@@ -865,7 +919,7 @@ fn pr_row(app: &App, pr: &PullRequestSnapshot, width: usize) -> Line<'static> {
             Style::default().fg(Color::DarkGray),
         ));
     }
-    others.push((status.clone(), status_style(&status)));
+    others.push((status.clone(), resolved_style));
     others.push((format!("checks {checks}"), checks_style));
     if show_review {
         let (text, style) = review_short(pr.review_decision);
@@ -947,6 +1001,17 @@ pub fn pr_status_label(app: &App, pr: &PullRequestSnapshot) -> String {
     }
     if pr.has_pending_current_checks() {
         return "Waiting CI".into();
+    }
+    // Unusual-terminal checks name the situation instead of falling
+    // through to the `Mergeable` fallback below: GitHub would still
+    // block the merge on them, and the engine never settles them clean.
+    if let Some(c) = pr.dominant_unusual_check() {
+        return match c.conclusion {
+            Conclusion::ActionRequired => "Waiting CI action".into(),
+            Conclusion::Cancelled => "CI cancelled".into(),
+            Conclusion::Stale => "CI stale".into(),
+            _ => "CI unknown".into(),
+        };
     }
     if pr.mergeable == Mergeable::Unknown {
         return "Waiting (mergeable unknown)".into();
@@ -1063,33 +1128,86 @@ fn detail_lines(app: &App, pr: &PullRequestSnapshot, width: usize) -> Vec<Line<'
         Some(_) => push(&mut lines, "Actionable: none".into(), Style::default()),
         None => push(&mut lines, "Actionable: not evaluated yet".into(), dim),
     }
-    if !pr.checks.is_empty() {
-        let mut line = "Checks: ".to_string();
-        for c in pr.current_checks() {
-            let mark = if c.conclusion.is_failure() {
-                "✗"
-            } else if c.status == CheckStatus::Completed {
-                "✓"
-            } else {
-                "…"
-            };
-            line.push_str(&format!("{mark}{} ", truncate(&c.name, 28)));
-        }
-        push(&mut lines, line, Style::default());
-        let failed = pr.failed_current_checks();
-        for c in failed.iter().take(6) {
-            push(
-                &mut lines,
-                format!("  failed: {}", c.name),
-                Style::default().fg(Color::Red),
-            );
-        }
-        if failed.len() > 6 {
-            push(
-                &mut lines,
-                format!("  … +{} more failed", failed.len() - 6),
-                Style::default().fg(Color::Red),
-            );
+    {
+        let current: Vec<&Check> = pr.current_checks().collect();
+        if current.is_empty() {
+            // Distinct no-checks marker (never a vacuous ✓).
+            push(&mut lines, "Checks: none".into(), dim);
+        } else {
+            let mut line = "Checks: ".to_string();
+            for c in &current {
+                // ✓ only for a genuine SUCCESS; skipped/neutral,
+                // pending and unusual states each get their own mark.
+                let mark = match c.classification() {
+                    CheckClass::Failing => "✗",
+                    CheckClass::Passing if c.conclusion == Conclusion::Skipped => "○",
+                    CheckClass::Passing if c.conclusion == Conclusion::Neutral => "◐",
+                    CheckClass::Passing => "✓",
+                    CheckClass::Pending => "…",
+                    CheckClass::UnusualTerminal => {
+                        if c.status == CheckStatus::Unknown || c.conclusion == Conclusion::Unknown {
+                            "?"
+                        } else {
+                            "!"
+                        }
+                    }
+                };
+                line.push_str(&format!("{mark}{} ", truncate(&c.name, 28)));
+            }
+            push(&mut lines, line, Style::default());
+            let failed = pr.failed_current_checks();
+            for c in failed.iter().take(6) {
+                push(
+                    &mut lines,
+                    format!("  failed: {}", c.name),
+                    Style::default().fg(Color::Red),
+                );
+            }
+            if failed.len() > 6 {
+                push(
+                    &mut lines,
+                    format!("  … +{} more failed", failed.len() - 6),
+                    Style::default().fg(Color::Red),
+                );
+            }
+            // Unusual-terminal checks listed by name with their actual
+            // state word — they are neither passes nor failures.
+            let unusual = pr.unusual_current_checks();
+            for c in unusual.iter().take(6) {
+                push(
+                    &mut lines,
+                    format!("  unusual: {} ({})", c.name, c.state_word()),
+                    Style::default().fg(Color::Yellow),
+                );
+            }
+            if unusual.len() > 6 {
+                push(
+                    &mut lines,
+                    format!("  … +{} more unusual", unusual.len() - 6),
+                    Style::default().fg(Color::Yellow),
+                );
+            }
+            // Pending checks likewise name their actual pending word
+            // (queued/waiting/expected/…) instead of only `…`.
+            let pending: Vec<&Check> = current
+                .iter()
+                .filter(|c| c.classification() == CheckClass::Pending)
+                .copied()
+                .collect();
+            for c in pending.iter().take(6) {
+                push(
+                    &mut lines,
+                    format!("  pending: {} ({})", c.name, c.state_word()),
+                    dim,
+                );
+            }
+            if pending.len() > 6 {
+                push(
+                    &mut lines,
+                    format!("  … +{} more pending", pending.len() - 6),
+                    dim,
+                );
+            }
         }
     }
     let eff = pr.effective_threads();
@@ -1840,6 +1958,8 @@ Quit: q or Ctrl+C stops workers first — running workers are cancelled (worker 
 
 Actionable = conflict (mergeable=CONFLICTING) · failed completed checks on current head SHA
          · Request-Changes review on current head SHA · unresolved non-outdated review threads (not yours)
+Completed cancelled/stale/action-required/unknown checks are not passes and never settle clean
+         (they wait, named in Details); skipped/neutral count as passing.
 Old-SHA Request-Changes = carry-over → Waiting ReReview (episode continues, budget not reset).
 
 Post-push settlement: after a worker pushes, no new dispatch (auto or manual) until all
@@ -2301,6 +2421,14 @@ mod tests {
             HELP_TEXT.contains("u update PR with its base branch"),
             "HELP_TEXT must document the update-with-base action:\n{HELP_TEXT}"
         );
+        assert!(
+            HELP_TEXT.contains("never settle clean"),
+            "HELP_TEXT must document unusual-terminal checks (#18):\n{HELP_TEXT}"
+        );
+        assert!(
+            HELP_TEXT.contains("skipped/neutral count as passing"),
+            "HELP_TEXT must document skipped/neutral passing (#18):\n{HELP_TEXT}"
+        );
     }
 
     #[test]
@@ -2335,6 +2463,347 @@ mod tests {
         // Tab badge for the actionable PR.
         let tabs = rendered_row(&app, 80, 3);
         assert!(tabs.contains("!1"), "dashboard badge missing: {tabs:?}");
+    }
+
+    fn app_with_current_checks(checks: Vec<Check>) -> App {
+        let mut app = App::new(PathBuf::from("."));
+        let mut pr = actionable_pr();
+        pr.checks = checks;
+        let ev = evaluate(&pr, "me");
+        app.evaluations.insert(42, ev);
+        app.prs = vec![pr];
+        app
+    }
+
+    fn pr_row_line(app: &App, width: u16, height: u16) -> String {
+        let frame = rendered_frame(app, width, height);
+        frame
+            .lines()
+            .find(|l| l.contains("#42") && l.contains("checks"))
+            .unwrap_or_else(|| panic!("PR row with checks segment missing:\n{frame}"))
+            .to_string()
+    }
+
+    fn detail_texts(app: &App, width: usize) -> Vec<String> {
+        let pr = app.prs[0].clone();
+        detail_lines(app, &pr, width)
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn unusual_only_row_and_label_never_show_pass() {
+        use crate::domain::test_support::*;
+        for (conclusion, short, wide, word) in [
+            (
+                Conclusion::ActionRequired,
+                "Action req",
+                "Waiting CI action",
+                "action_required",
+            ),
+            (
+                Conclusion::Cancelled,
+                "Cancelled",
+                "CI cancelled",
+                "cancelled",
+            ),
+            (Conclusion::Stale, "Stale", "CI stale", "stale"),
+            (
+                Conclusion::Unknown,
+                "CI unknown",
+                "CI unknown",
+                "unknown: FUTURE_X",
+            ),
+        ] {
+            let c = if conclusion == Conclusion::Unknown {
+                check_raw(
+                    "ci",
+                    "aaa111bbb222",
+                    CheckStatus::Completed,
+                    conclusion,
+                    Some("FUTURE_X"),
+                )
+            } else {
+                check("ci", "aaa111bbb222", CheckStatus::Completed, conclusion)
+            };
+            let app = app_with_current_checks(vec![c]);
+            // 80 cols: short status forms (row inner width < 84).
+            let row = pr_row_line(&app, 80, 24);
+            assert!(
+                row.contains("checks !1/1"),
+                "{conclusion:?} segment: {row:?}"
+            );
+            assert!(
+                row.contains(short),
+                "{conclusion:?} short label {short:?}: {row:?}"
+            );
+            assert!(
+                !row.contains("✓"),
+                "{conclusion:?} must not pass-mark the row: {row:?}"
+            );
+            assert!(
+                !row.contains("Mergeable"),
+                "{conclusion:?} must not label Mergeable: {row:?}"
+            );
+            // Wide: full label names the situation.
+            let row_wide = pr_row_line(&app, 150, 40);
+            assert!(
+                row_wide.contains(wide),
+                "{conclusion:?} wide label {wide:?}: {row_wide:?}"
+            );
+            assert!(
+                row_wide.contains("checks !1/1"),
+                "{conclusion:?} wide segment: {row_wide:?}"
+            );
+            // Details lists the check by name with its actual word.
+            let texts = detail_texts(&app, 80);
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t == &format!("  unusual: ci ({word})")),
+                "{conclusion:?} details listing: {texts:?}"
+            );
+            for (w, h) in [(40u16, 10u16), (24, 8)] {
+                let frame = rendered_frame(&app, w, h);
+                assert_eq!(
+                    frame.lines().count(),
+                    h as usize,
+                    "tiny {w}x{h} must render"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unusual_status_keeps_yellow_bold_style_at_narrow_width() {
+        use crate::domain::test_support::*;
+        // Regression: styling must come from the full label, not the
+        // short form — "Cancelled"/"Stale"/"Action req" don't match
+        // `status_style`'s prefixes and rendered dark gray at <84.
+        for (conclusion, short, wide) in [
+            (
+                Conclusion::ActionRequired,
+                "Action req",
+                "Waiting CI action",
+            ),
+            (Conclusion::Cancelled, "Cancelled", "CI cancelled"),
+            (Conclusion::Stale, "Stale", "CI stale"),
+            (Conclusion::Unknown, "CI unknown", "CI unknown"),
+        ] {
+            let app = app_with_current_checks(vec![check(
+                "ci",
+                "aaa111bbb222",
+                CheckStatus::Completed,
+                conclusion,
+            )]);
+            let pr = app.prs[0].clone();
+            for (width, text) in [(80usize, short), (150, wide)] {
+                let line = pr_row(&app, &pr, width);
+                let span = line
+                    .spans
+                    .iter()
+                    .find(|s| &*s.content == text)
+                    .unwrap_or_else(|| panic!("{conclusion:?} status span {text:?} missing"));
+                assert_eq!(
+                    span.style.fg,
+                    Some(Color::Yellow),
+                    "{conclusion:?} at width {width} must be yellow: {span:?}"
+                );
+                assert!(
+                    span.style.add_modifier.contains(Modifier::BOLD),
+                    "{conclusion:?} at width {width} must be bold: {span:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn skipped_and_neutral_are_visually_distinct_from_success() {
+        use crate::domain::test_support::*;
+        let success = app_with_current_checks(vec![check(
+            "ci",
+            "aaa111bbb222",
+            CheckStatus::Completed,
+            Conclusion::Success,
+        )]);
+        let row = pr_row_line(&success, 80, 24);
+        assert!(row.contains("checks ✓1"), "all-success row: {row:?}");
+        assert!(
+            !row.contains("○"),
+            "all-success row must not show ○: {row:?}"
+        );
+
+        let skipped = app_with_current_checks(vec![check(
+            "ci",
+            "aaa111bbb222",
+            CheckStatus::Completed,
+            Conclusion::Skipped,
+        )]);
+        let row = pr_row_line(&skipped, 80, 24);
+        assert!(row.contains("checks ○1"), "skipped-only row: {row:?}");
+        assert!(
+            !row.contains("✓1"),
+            "skipped-only must not show ✓1: {row:?}"
+        );
+        assert!(
+            detail_texts(&skipped, 80).iter().any(|t| t.contains("○ci")),
+            "details skipped mark: {:?}",
+            detail_texts(&skipped, 80)
+        );
+
+        let neutral = app_with_current_checks(vec![check(
+            "ci",
+            "aaa111bbb222",
+            CheckStatus::Completed,
+            Conclusion::Neutral,
+        )]);
+        let row = pr_row_line(&neutral, 80, 24);
+        assert!(row.contains("checks ○1"), "neutral-only row: {row:?}");
+        assert!(
+            detail_texts(&neutral, 80).iter().any(|t| t.contains("◐ci")),
+            "details neutral mark: {:?}",
+            detail_texts(&neutral, 80)
+        );
+
+        let mixed = app_with_current_checks(vec![
+            check(
+                "a",
+                "aaa111bbb222",
+                CheckStatus::Completed,
+                Conclusion::Success,
+            ),
+            check(
+                "b",
+                "aaa111bbb222",
+                CheckStatus::Completed,
+                Conclusion::Skipped,
+            ),
+        ]);
+        let row = pr_row_line(&mixed, 80, 24);
+        assert!(row.contains("checks ✓1/○1"), "mixed passing row: {row:?}");
+    }
+
+    #[test]
+    fn empty_rollup_shows_no_checks_marker_not_a_pass() {
+        let app = app_with_current_checks(vec![]);
+        let row = pr_row_line(&app, 80, 24);
+        assert!(row.contains("checks —0"), "empty rollup row: {row:?}");
+        assert!(
+            !row.contains("✓0"),
+            "empty rollup must not show ✓0: {row:?}"
+        );
+        // Vacuous clean settle is pinned: mergeable MERGEABLE still
+        // labels Mergeable at wide sizes even with no checks.
+        let row_wide = pr_row_line(&app, 150, 40);
+        assert!(
+            row_wide.contains("Mergeable"),
+            "empty+mergeable wide row: {row_wide:?}"
+        );
+        assert!(
+            detail_texts(&app, 80).iter().any(|t| t == "Checks: none"),
+            "details empty rollup: {:?}",
+            detail_texts(&app, 80)
+        );
+    }
+
+    #[test]
+    fn pending_precedence_and_pending_words_in_details() {
+        use crate::domain::test_support::*;
+        let app = app_with_current_checks(vec![
+            check(
+                "gate",
+                "aaa111bbb222",
+                CheckStatus::Waiting,
+                Conclusion::Unknown,
+            ),
+            check(
+                "exp",
+                "aaa111bbb222",
+                CheckStatus::Expected,
+                Conclusion::Unknown,
+            ),
+            check(
+                "ci",
+                "aaa111bbb222",
+                CheckStatus::Completed,
+                Conclusion::Cancelled,
+            ),
+        ]);
+        let row = pr_row_line(&app, 80, 24);
+        assert!(
+            row.contains("checks …3"),
+            "pending wins the segment: {row:?}"
+        );
+        assert!(
+            row.contains("Waiting CI"),
+            "pending wins the label: {row:?}"
+        );
+        let texts = detail_texts(&app, 80);
+        assert!(
+            texts.iter().any(|t| t == "  pending: gate (waiting)"),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "  pending: exp (expected)"),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "  unusual: ci (cancelled)"),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("…gate")),
+            "pending mark: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("!ci")),
+            "unusual mark: {texts:?}"
+        );
+        // Listing line counts are width-independent (scroll sync).
+        let counts: Vec<usize> = [12usize, 38, 80]
+            .iter()
+            .map(|w| detail_texts(&app, *w).len())
+            .collect();
+        assert!(
+            counts.windows(2).all(|c| c[0] == c[1]),
+            "width-dependent counts: {counts:?}"
+        );
+    }
+
+    #[test]
+    fn failure_plus_unusual_stays_red_and_actionable() {
+        use crate::domain::test_support::*;
+        let app = app_with_current_checks(vec![
+            check(
+                "ci",
+                "aaa111bbb222",
+                CheckStatus::Completed,
+                Conclusion::Failure,
+            ),
+            check(
+                "deploy",
+                "aaa111bbb222",
+                CheckStatus::Completed,
+                Conclusion::ActionRequired,
+            ),
+        ]);
+        let row = pr_row_line(&app, 80, 24);
+        assert!(row.contains("checks ✗1/2"), "failure segment wins: {row:?}");
+        assert!(row.contains("Attention"), "actionable label: {row:?}");
+        let texts = detail_texts(&app, 80);
+        assert!(texts.iter().any(|t| t == "  failed: ci"), "{texts:?}");
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "  unusual: deploy (action_required)"),
+            "{texts:?}"
+        );
     }
 
     #[test]

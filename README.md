@@ -85,9 +85,25 @@ SHA**:
 | Reason | Rule |
 |---|---|
 | Conflict | `mergeable = CONFLICTING` |
-| CI failure | A completed check on the current head concluded `FAILURE`, `TIMED_OUT`, or `STARTUP_FAILURE` (pending, cancelled, skipped, and neutral checks are not failures) |
+| CI failure | A completed check on the current head concluded `FAILURE`, `TIMED_OUT`, or `STARTUP_FAILURE` (a `StatusContext` in `ERROR` also counts as a failure) |
 | Review changes requested | A `CHANGES_REQUESTED` review submitted against the current head SHA |
 | Review thread | An unresolved, non-outdated review thread not authored by you, tied to the current head (bot threads count) |
+
+Every other CI state GitHub can report is classified explicitly — never
+squeezed into pass/fail:
+
+| CI state on the current head | Classification |
+|---|---|
+| `CheckRun` `QUEUED` / `IN_PROGRESS` / `REQUESTED` / `WAITING` / `PENDING`; `StatusContext` `EXPECTED` / `PENDING` | **Pending** — not terminal (blocks the settlement gate), not actionable; Details shows the actual word (`queued`, `waiting`, `expected`, …) |
+| `SUCCESS` / `SKIPPED` / `NEUTRAL` | **Passing** — terminal, counts toward a clean settle; skipped/neutral are shown distinctly from a real success |
+| `ACTION_REQUIRED` / `CANCELLED` / `STALE`, a completed check with an unknown or missing conclusion, or an unrecognised status/state | **Unusual terminal** — terminal, but **not** passing and never clean: no worker is dispatched for it, the episode does not end as *Waiting Merge*, and the status names it (e.g. *Waiting CI action*, *CI cancelled*). An unrecognised raw value is preserved for display (`unknown: <raw>`) and logged to Logs once per distinct value per run |
+
+A PR with only unusual-terminal checks therefore waits instead of
+settling clean, while a genuine failure alongside one still dispatches
+normally (unusual-terminal checks do not block the settlement gate from
+opening for it). An empty check rollup shows a distinct no-checks
+marker (`—0` / `Checks: none`) rather than a pass, but — with nothing
+blocking — can still settle clean when the PR is mergeable.
 
 An old Request-Changes decision carried over onto a new head is **not**
 actionable: the PR moves to *Waiting ReReview* and the episode (and its
@@ -111,8 +127,11 @@ budget) continues until the reviewer comments on the new head.
   push-reject outcomes suppress automatic redispatch of the same signature.
 - **Settlement gate.** After a worker pushes, no new dispatch (automatic or
   manual) is allowed until all checks on the new head are terminal and
-  `mergeable != UNKNOWN`. The settlement timeout (default 30m) only logs a
-  warning — it never opens the gate.
+  `mergeable != UNKNOWN`. Ending an episode clean additionally requires
+  every check to be *passing* (`SUCCESS`/`SKIPPED`/`NEUTRAL`) — a
+  cancelled, stale, action-required, or unknown-conclusion check is
+  terminal but never clean. The settlement timeout (default 30m) only
+  logs a warning — it never opens the gate.
 - **Push safety.** Prloom only ever pushes to the PR's head repository and
   ref (preserving SSH/HTTPS transport), never to the base branch, and never
   force-pushes. You must hold `WRITE`, `ADMIN`, or `MAINTAIN` permission on

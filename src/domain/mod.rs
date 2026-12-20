@@ -91,10 +91,92 @@ impl ReviewDecision {
 }
 
 /// Unified completion state for both `CheckRun` and `StatusContext` nodes.
+/// Every documented GitHub pending status has its own variant so Details
+/// can name the actual state (`queued`, `waiting`, `expected`, …) instead
+/// of a bare ellipsis. `Unknown` carries no payload; the raw string is
+/// preserved on [`Check::raw_state`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CheckStatus {
     Completed,
-    NotCompleted,
+    Queued,
+    InProgress,
+    Requested,
+    Waiting,
+    Pending,
+    Expected,
+    Unknown,
+}
+
+impl CheckStatus {
+    /// Map a `CheckRun` GraphQL status (`CheckStatusState`). Anything
+    /// unrecognised — including a missing value — is `Unknown`.
+    pub fn from_gh_check_run(s: Option<&str>) -> Self {
+        match s {
+            Some("COMPLETED") => CheckStatus::Completed,
+            Some("QUEUED") => CheckStatus::Queued,
+            Some("IN_PROGRESS") => CheckStatus::InProgress,
+            Some("REQUESTED") => CheckStatus::Requested,
+            Some("WAITING") => CheckStatus::Waiting,
+            Some("PENDING") => CheckStatus::Pending,
+            _ => CheckStatus::Unknown,
+        }
+    }
+
+    /// Map a `StatusContext` GraphQL state (`StatusState`) to the
+    /// unified `(status, conclusion)` pair. `ERROR` keeps mapping to
+    /// the failure bucket (actionable `CiFailure`); `EXPECTED`/`PENDING`
+    /// stay pending; anything else is `Unknown`.
+    pub fn from_gh_status_context(s: Option<&str>) -> (Self, Conclusion) {
+        match s {
+            Some("SUCCESS") => (CheckStatus::Completed, Conclusion::Success),
+            Some("FAILURE") | Some("ERROR") => (CheckStatus::Completed, Conclusion::Failure),
+            Some("PENDING") => (CheckStatus::Pending, Conclusion::Unknown),
+            Some("EXPECTED") => (CheckStatus::Expected, Conclusion::Unknown),
+            _ => (CheckStatus::Unknown, Conclusion::Unknown),
+        }
+    }
+
+    pub fn is_pending(&self) -> bool {
+        matches!(
+            self,
+            CheckStatus::Queued
+                | CheckStatus::InProgress
+                | CheckStatus::Requested
+                | CheckStatus::Waiting
+                | CheckStatus::Pending
+                | CheckStatus::Expected
+        )
+    }
+
+    /// Lowercase snake-case word shown in Details listings.
+    pub fn label(&self) -> &'static str {
+        match self {
+            CheckStatus::Completed => "completed",
+            CheckStatus::Queued => "queued",
+            CheckStatus::InProgress => "in_progress",
+            CheckStatus::Requested => "requested",
+            CheckStatus::Waiting => "waiting",
+            CheckStatus::Pending => "pending",
+            CheckStatus::Expected => "expected",
+            CheckStatus::Unknown => "unknown",
+        }
+    }
+}
+
+/// The single classification every consumer (engine settlement, UI
+/// rendering) derives from a check's `(status, conclusion)` pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CheckClass {
+    /// Non-terminal, not actionable (still running / waiting / expected).
+    Pending,
+    /// Terminal and non-blocking: `SUCCESS`/`SKIPPED`/`NEUTRAL`.
+    Passing,
+    /// Terminal and actionable: `FAILURE`/`TIMED_OUT`/`STARTUP_FAILURE`/`ERROR`.
+    Failing,
+    /// Terminal but neither passing nor clean: `ACTION_REQUIRED`,
+    /// `CANCELLED`, `STALE`, unknown/missing conclusions and unknown
+    /// statuses. Never dispatched on, never ends an episode clean.
+    UnusualTerminal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -135,9 +217,39 @@ impl Conclusion {
             Conclusion::Failure | Conclusion::TimedOut | Conclusion::StartupFailure
         )
     }
-    #[allow(dead_code)]
-    pub fn label(&self) -> String {
-        format!("{:?}", self).to_uppercase()
+    /// Conclusions GitHub treats as non-blocking passes.
+    pub fn is_passing(&self) -> bool {
+        matches!(
+            self,
+            Conclusion::Success | Conclusion::Skipped | Conclusion::Neutral
+        )
+    }
+    /// Completed conclusions that are terminal but neither passing nor
+    /// failing: they must never render as a pass or settle an episode
+    /// clean, and they never dispatch a worker.
+    pub fn is_unusual_terminal(&self) -> bool {
+        matches!(
+            self,
+            Conclusion::ActionRequired
+                | Conclusion::Cancelled
+                | Conclusion::Stale
+                | Conclusion::Unknown
+        )
+    }
+    /// Lowercase snake-case GitHub word for this conclusion.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Conclusion::Success => "success",
+            Conclusion::Failure => "failure",
+            Conclusion::TimedOut => "timed_out",
+            Conclusion::StartupFailure => "startup_failure",
+            Conclusion::Cancelled => "cancelled",
+            Conclusion::Skipped => "skipped",
+            Conclusion::Neutral => "neutral",
+            Conclusion::ActionRequired => "action_required",
+            Conclusion::Stale => "stale",
+            Conclusion::Unknown => "unknown",
+        }
     }
 }
 
@@ -148,6 +260,58 @@ pub struct Check {
     pub conclusion: Conclusion,
     pub head_sha: String,
     pub completed_at: Option<DateTime<Utc>>,
+    /// Raw GitHub status/conclusion/state string, preserved only when
+    /// it was not a recognised documented value (future/unknown values,
+    /// or a missing conclusion on a completed check). `None` for every
+    /// recognised value. `Check` is never persisted to `state.json`;
+    /// `serde(default)` keeps any ad-hoc deserialization tolerant.
+    #[serde(default)]
+    pub raw_state: Option<String>,
+}
+
+impl Check {
+    /// The one classification for this check (see [`CheckClass`]).
+    pub fn classification(&self) -> CheckClass {
+        if self.status.is_pending() {
+            return CheckClass::Pending;
+        }
+        match self.status {
+            CheckStatus::Unknown => CheckClass::UnusualTerminal,
+            // Only `Completed` reaches here (pending handled above).
+            _ => {
+                if self.conclusion.is_failure() {
+                    CheckClass::Failing
+                } else if self.conclusion.is_passing() {
+                    CheckClass::Passing
+                } else if self.conclusion.is_unusual_terminal() {
+                    CheckClass::UnusualTerminal
+                } else {
+                    // Unreachable: the three predicates cover every variant.
+                    CheckClass::UnusualTerminal
+                }
+            }
+        }
+    }
+
+    /// The actual state word for Details listings: the pending status
+    /// word while pending, the conclusion word when completed, and
+    /// `unknown: <raw>` (or just `unknown`) for unrecognised values.
+    pub fn state_word(&self) -> String {
+        match self.classification() {
+            CheckClass::Pending => self.status.label().to_string(),
+            CheckClass::Passing | CheckClass::Failing => self.conclusion.label().to_string(),
+            CheckClass::UnusualTerminal => {
+                if self.status == CheckStatus::Unknown || self.conclusion == Conclusion::Unknown {
+                    match self.raw_state.as_deref() {
+                        Some(raw) if !raw.is_empty() => format!("unknown: {raw}"),
+                        _ => "unknown".to_string(),
+                    }
+                } else {
+                    self.conclusion.label().to_string()
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -211,16 +375,55 @@ impl PullRequestSnapshot {
     }
     pub fn failed_current_checks(&self) -> Vec<&Check> {
         self.current_checks()
-            .filter(|c| c.status == CheckStatus::Completed && c.conclusion.is_failure())
+            .filter(|c| c.classification() == CheckClass::Failing)
             .collect()
     }
     pub fn has_pending_current_checks(&self) -> bool {
         self.current_checks()
-            .any(|c| c.status == CheckStatus::NotCompleted)
+            .any(|c| c.classification() == CheckClass::Pending)
     }
+    /// No pending checks on the current head. Unusual-terminal and
+    /// unknown-status checks count as terminal here (the settlement
+    /// gate may open for a genuine failure); *clean* is the separate
+    /// [`Self::all_current_checks_passing`] predicate.
     pub fn all_current_checks_terminal(&self) -> bool {
         self.current_checks()
-            .all(|c| c.status == CheckStatus::Completed)
+            .all(|c| c.classification() != CheckClass::Pending)
+    }
+    pub fn unusual_current_checks(&self) -> Vec<&Check> {
+        self.current_checks()
+            .filter(|c| c.classification() == CheckClass::UnusualTerminal)
+            .collect()
+    }
+    pub fn has_unusual_current_checks(&self) -> bool {
+        self.current_checks()
+            .any(|c| c.classification() == CheckClass::UnusualTerminal)
+    }
+    /// Every current-head check is passing (`SUCCESS`/`SKIPPED`/`NEUTRAL`).
+    /// Vacuously true for an empty rollup: no checks means nothing is
+    /// blocking, which pins the pre-existing clean-settle behaviour
+    /// (the UI still shows a distinct no-checks marker, never `✓0`).
+    pub fn all_current_checks_passing(&self) -> bool {
+        self.current_checks()
+            .all(|c| c.classification() == CheckClass::Passing)
+    }
+    /// The unusual check that names the PR's situation, by precedence
+    /// `ACTION_REQUIRED` > `CANCELLED` > `STALE` > unknown.
+    pub fn dominant_unusual_check(&self) -> Option<&Check> {
+        let unusual = self.unusual_current_checks();
+        for want in [
+            Conclusion::ActionRequired,
+            Conclusion::Cancelled,
+            Conclusion::Stale,
+        ] {
+            if let Some(c) = unusual
+                .iter()
+                .find(|c| c.status == CheckStatus::Completed && c.conclusion == want)
+            {
+                return Some(c);
+            }
+        }
+        unusual.first().copied()
     }
     pub fn has_current_request_changes(&self) -> bool {
         self.review_decision == ReviewDecision::ChangesRequested
@@ -405,7 +608,20 @@ pub mod test_support {
             conclusion,
             head_sha: sha.into(),
             completed_at: None,
+            raw_state: None,
         }
+    }
+
+    pub fn check_raw(
+        name: &str,
+        sha: &str,
+        status: CheckStatus,
+        conclusion: Conclusion,
+        raw_state: Option<&str>,
+    ) -> Check {
+        let mut c = check(name, sha, status, conclusion);
+        c.raw_state = raw_state.map(str::to_string);
+        c
     }
 
     pub fn thread(id: &str, author: &str, sha: Option<&str>) -> ReviewThreadInfo {
@@ -480,10 +696,12 @@ mod tests {
         pr.checks.push(check(
             "ci",
             "aaa111",
-            CheckStatus::NotCompleted,
+            CheckStatus::InProgress,
             Conclusion::Unknown,
         ));
         assert!(!evaluate(&pr, "me").is_actionable());
+        assert!(pr.has_pending_current_checks());
+        assert!(!pr.all_current_checks_terminal());
     }
 
     #[test]
@@ -508,6 +726,336 @@ mod tests {
             Conclusion::Cancelled,
         ));
         assert!(!evaluate(&pr, "me").is_actionable());
+        // …but it is terminal-unusual: not passing, not clean.
+        assert_eq!(pr.checks[0].classification(), CheckClass::UnusualTerminal);
+        assert!(pr.all_current_checks_terminal());
+        assert!(!pr.all_current_checks_passing());
+        assert!(pr.has_unusual_current_checks());
+    }
+
+    #[test]
+    fn conclusion_from_gh_table() {
+        for (raw, want, label) in [
+            ("SUCCESS", Conclusion::Success, "success"),
+            ("FAILURE", Conclusion::Failure, "failure"),
+            ("TIMED_OUT", Conclusion::TimedOut, "timed_out"),
+            (
+                "STARTUP_FAILURE",
+                Conclusion::StartupFailure,
+                "startup_failure",
+            ),
+            ("CANCELLED", Conclusion::Cancelled, "cancelled"),
+            ("SKIPPED", Conclusion::Skipped, "skipped"),
+            ("NEUTRAL", Conclusion::Neutral, "neutral"),
+            (
+                "ACTION_REQUIRED",
+                Conclusion::ActionRequired,
+                "action_required",
+            ),
+            ("STALE", Conclusion::Stale, "stale"),
+            ("SOME_FUTURE_VALUE", Conclusion::Unknown, "unknown"),
+            ("", Conclusion::Unknown, "unknown"),
+        ] {
+            let c = Conclusion::from_gh(raw);
+            assert_eq!(c, want, "from_gh({raw:?})");
+            assert_eq!(c.label(), label, "label({raw:?})");
+        }
+        for c in [
+            Conclusion::Failure,
+            Conclusion::TimedOut,
+            Conclusion::StartupFailure,
+        ] {
+            assert!(
+                c.is_failure() && !c.is_passing() && !c.is_unusual_terminal(),
+                "{c:?}"
+            );
+        }
+        for c in [
+            Conclusion::Success,
+            Conclusion::Skipped,
+            Conclusion::Neutral,
+        ] {
+            assert!(
+                c.is_passing() && !c.is_failure() && !c.is_unusual_terminal(),
+                "{c:?}"
+            );
+        }
+        for c in [
+            Conclusion::ActionRequired,
+            Conclusion::Cancelled,
+            Conclusion::Stale,
+            Conclusion::Unknown,
+        ] {
+            assert!(
+                c.is_unusual_terminal() && !c.is_failure() && !c.is_passing(),
+                "{c:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn checkrun_status_from_gh_table() {
+        for (raw, want, label) in [
+            (Some("COMPLETED"), CheckStatus::Completed, "completed"),
+            (Some("QUEUED"), CheckStatus::Queued, "queued"),
+            (Some("IN_PROGRESS"), CheckStatus::InProgress, "in_progress"),
+            (Some("REQUESTED"), CheckStatus::Requested, "requested"),
+            (Some("WAITING"), CheckStatus::Waiting, "waiting"),
+            (Some("PENDING"), CheckStatus::Pending, "pending"),
+            (Some("SOME_FUTURE_STATUS"), CheckStatus::Unknown, "unknown"),
+            (Some(""), CheckStatus::Unknown, "unknown"),
+            (None, CheckStatus::Unknown, "unknown"),
+        ] {
+            let s = CheckStatus::from_gh_check_run(raw);
+            assert_eq!(s, want, "from_gh_check_run({raw:?})");
+            assert_eq!(s.label(), label, "label({raw:?})");
+            assert_eq!(s.is_pending(), want.is_pending());
+        }
+        assert!(!CheckStatus::Completed.is_pending());
+        assert!(CheckStatus::Waiting.is_pending());
+        assert!(!CheckStatus::Unknown.is_pending());
+    }
+
+    #[test]
+    fn status_context_from_gh_table() {
+        for (raw, want_status, want_conclusion, want_class) in [
+            (
+                Some("SUCCESS"),
+                CheckStatus::Completed,
+                Conclusion::Success,
+                CheckClass::Passing,
+            ),
+            (
+                Some("FAILURE"),
+                CheckStatus::Completed,
+                Conclusion::Failure,
+                CheckClass::Failing,
+            ),
+            (
+                Some("ERROR"),
+                CheckStatus::Completed,
+                Conclusion::Failure,
+                CheckClass::Failing,
+            ),
+            (
+                Some("PENDING"),
+                CheckStatus::Pending,
+                Conclusion::Unknown,
+                CheckClass::Pending,
+            ),
+            (
+                Some("EXPECTED"),
+                CheckStatus::Expected,
+                Conclusion::Unknown,
+                CheckClass::Pending,
+            ),
+            (
+                Some("FUTURE_STATE"),
+                CheckStatus::Unknown,
+                Conclusion::Unknown,
+                CheckClass::UnusualTerminal,
+            ),
+            (
+                Some(""),
+                CheckStatus::Unknown,
+                Conclusion::Unknown,
+                CheckClass::UnusualTerminal,
+            ),
+            (
+                None,
+                CheckStatus::Unknown,
+                Conclusion::Unknown,
+                CheckClass::UnusualTerminal,
+            ),
+        ] {
+            let (status, conclusion) = CheckStatus::from_gh_status_context(raw);
+            assert_eq!(
+                (status, conclusion),
+                (want_status, want_conclusion),
+                "{raw:?}"
+            );
+            let c = check("ctx", "aaa111", status, conclusion);
+            assert_eq!(c.classification(), want_class, "{raw:?}");
+        }
+        // ERROR keeps the actionable failure behaviour.
+        let (status, conclusion) = CheckStatus::from_gh_status_context(Some("ERROR"));
+        let mut pr = base_pr();
+        pr.checks
+            .push(check("legacy", "aaa111", status, conclusion));
+        assert!(evaluate(&pr, "me")
+            .reasons
+            .iter()
+            .any(|r| matches!(r, ActionableReason::CiFailure { .. })));
+    }
+
+    #[test]
+    fn completed_conclusion_classification_table() {
+        for (conclusion, want) in [
+            (Conclusion::Success, CheckClass::Passing),
+            (Conclusion::Skipped, CheckClass::Passing),
+            (Conclusion::Neutral, CheckClass::Passing),
+            (Conclusion::Failure, CheckClass::Failing),
+            (Conclusion::TimedOut, CheckClass::Failing),
+            (Conclusion::StartupFailure, CheckClass::Failing),
+            (Conclusion::ActionRequired, CheckClass::UnusualTerminal),
+            (Conclusion::Cancelled, CheckClass::UnusualTerminal),
+            (Conclusion::Stale, CheckClass::UnusualTerminal),
+            (Conclusion::Unknown, CheckClass::UnusualTerminal),
+        ] {
+            let c = check("ci", "aaa111", CheckStatus::Completed, conclusion);
+            assert_eq!(c.classification(), want, "{conclusion:?}");
+            assert_eq!(c.state_word(), conclusion.label(), "{conclusion:?}");
+        }
+        // Pending statuses classify Pending regardless of conclusion.
+        for status in [
+            CheckStatus::Queued,
+            CheckStatus::InProgress,
+            CheckStatus::Requested,
+            CheckStatus::Waiting,
+            CheckStatus::Pending,
+            CheckStatus::Expected,
+        ] {
+            let c = check("ci", "aaa111", status, Conclusion::Unknown);
+            assert_eq!(c.classification(), CheckClass::Pending, "{status:?}");
+            assert_eq!(c.state_word(), status.label(), "{status:?}");
+        }
+        // Unknown status is unusual-terminal even with a known conclusion.
+        let c = check("ci", "aaa111", CheckStatus::Unknown, Conclusion::Success);
+        assert_eq!(c.classification(), CheckClass::UnusualTerminal);
+    }
+
+    #[test]
+    fn unusual_and_passing_checks_are_not_actionable() {
+        for conclusion in [
+            Conclusion::ActionRequired,
+            Conclusion::Cancelled,
+            Conclusion::Stale,
+            Conclusion::Skipped,
+            Conclusion::Neutral,
+            Conclusion::Success,
+        ] {
+            let mut pr = base_pr();
+            pr.checks
+                .push(check("ci", "aaa111", CheckStatus::Completed, conclusion));
+            assert!(!evaluate(&pr, "me").is_actionable(), "{conclusion:?}");
+        }
+        // Unknown conclusion (future/missing) with raw preserved.
+        let mut pr = base_pr();
+        pr.checks.push(check_raw(
+            "ci",
+            "aaa111",
+            CheckStatus::Completed,
+            Conclusion::Unknown,
+            Some("FUTURE_X"),
+        ));
+        assert!(!evaluate(&pr, "me").is_actionable());
+        assert_eq!(pr.checks[0].state_word(), "unknown: FUTURE_X");
+        assert_eq!(
+            pr.dominant_unusual_check().map(|c| c.name.as_str()),
+            Some("ci")
+        );
+    }
+
+    #[test]
+    fn unknown_status_preserves_raw_and_is_unusual() {
+        let c = check_raw(
+            "ci",
+            "aaa111",
+            CheckStatus::Unknown,
+            Conclusion::Unknown,
+            Some("PAUSED_NEW"),
+        );
+        assert_eq!(c.classification(), CheckClass::UnusualTerminal);
+        assert_eq!(c.state_word(), "unknown: PAUSED_NEW");
+        // Missing/empty raw still renders a word, never a pass.
+        let c = check("ci", "aaa111", CheckStatus::Completed, Conclusion::Unknown);
+        assert_eq!(c.state_word(), "unknown");
+        let c = check_raw(
+            "ci",
+            "aaa111",
+            CheckStatus::Completed,
+            Conclusion::Unknown,
+            Some(""),
+        );
+        assert_eq!(c.state_word(), "unknown");
+    }
+
+    #[test]
+    fn snapshot_terminal_and_passing_predicates() {
+        // Empty rollup: vacuously terminal and passing (pinned).
+        let pr = base_pr();
+        assert!(pr.all_current_checks_terminal());
+        assert!(pr.all_current_checks_passing());
+        assert!(!pr.has_pending_current_checks());
+        assert!(!pr.has_unusual_current_checks());
+        // Passing + unusual: terminal, not passing, not pending.
+        let mut pr = base_pr();
+        pr.checks.push(check(
+            "ok",
+            "aaa111",
+            CheckStatus::Completed,
+            Conclusion::Success,
+        ));
+        pr.checks.push(check(
+            "skip",
+            "aaa111",
+            CheckStatus::Completed,
+            Conclusion::Skipped,
+        ));
+        pr.checks.push(check(
+            "stuck",
+            "aaa111",
+            CheckStatus::Completed,
+            Conclusion::Stale,
+        ));
+        assert!(pr.all_current_checks_terminal());
+        assert!(!pr.all_current_checks_passing());
+        assert!(!pr.has_pending_current_checks());
+        assert_eq!(pr.unusual_current_checks().len(), 1);
+        assert_eq!(
+            pr.dominant_unusual_check().map(|c| c.name.as_str()),
+            Some("stuck")
+        );
+        // Pending dominates terminality.
+        pr.checks.push(check(
+            "run",
+            "aaa111",
+            CheckStatus::Waiting,
+            Conclusion::Unknown,
+        ));
+        assert!(!pr.all_current_checks_terminal());
+        assert!(pr.has_pending_current_checks());
+    }
+
+    #[test]
+    fn dominant_unusual_precedence() {
+        let mut pr = base_pr();
+        pr.checks.push(check(
+            "old-stale",
+            "aaa111",
+            CheckStatus::Completed,
+            Conclusion::Stale,
+        ));
+        pr.checks.push(check(
+            "can",
+            "aaa111",
+            CheckStatus::Completed,
+            Conclusion::Cancelled,
+        ));
+        assert_eq!(
+            pr.dominant_unusual_check().map(|c| c.name.as_str()),
+            Some("can")
+        );
+        pr.checks.push(check(
+            "gate",
+            "aaa111",
+            CheckStatus::Completed,
+            Conclusion::ActionRequired,
+        ));
+        assert_eq!(
+            pr.dominant_unusual_check().map(|c| c.name.as_str()),
+            Some("gate")
+        );
     }
 
     #[test]

@@ -376,6 +376,11 @@ pub struct App {
     next_poll: tokio::time::Instant,
     worker_seq: u64,
     settling_warned: HashSet<u64>,
+    /// Raw unrecognised CI check-state strings already logged this
+    /// run (in-memory only, like `settling_warned`): refreshes are
+    /// frequent, so each distinct future/unknown value is logged to
+    /// the in-app Logs exactly once instead of once per poll.
+    seen_unknown_check_states: HashSet<String>,
     /// Graceful shutdown in progress: all workers cancelled, queue
     /// dropped, loop stays alive until `Finished` events arrive (or
     /// the grace deadline / a second quit forces tree-kills).
@@ -455,6 +460,7 @@ impl App {
             next_poll: tokio::time::Instant::now(),
             worker_seq: 0,
             settling_warned: HashSet::new(),
+            seen_unknown_check_states: HashSet::new(),
             shutting_down: false,
             force_quit: false,
             shutdown_started_at: None,
@@ -512,6 +518,30 @@ impl App {
     }
     fn log_error(&mut self, pr: Option<u64>, msg: impl Into<String>) {
         self.push_log(LogLevel::Error, pr, msg);
+    }
+
+    /// Log each distinct unrecognised raw CI check-state string on
+    /// this snapshot exactly once per run (see
+    /// `seen_unknown_check_states`). Called wherever a fresh snapshot
+    /// is applied (bulk refresh and queue revalidation); the raw
+    /// value is preserved on the check itself for Details display.
+    fn note_unknown_check_states(&mut self, pr: &PullRequestSnapshot) {
+        for c in pr.current_checks() {
+            let Some(raw) = c.raw_state.as_deref() else {
+                continue;
+            };
+            if self.seen_unknown_check_states.insert(raw.to_string()) {
+                let shown = if raw.is_empty() { "(missing)" } else { raw };
+                self.log_warn(
+                    Some(pr.number),
+                    format!(
+                        "unrecognised CI check state {shown:?} on PR #{} check {:?} — \
+                         classified unusual-terminal (not passing, never dispatched)",
+                        pr.number, c.name
+                    ),
+                );
+            }
+        }
     }
 
     /// Set the status-bar message and stamp it for expiry. Prefer
@@ -599,6 +629,7 @@ impl App {
             }
             Filter::Waiting => {
                 pr.has_pending_current_checks()
+                    || pr.has_unusual_current_checks()
                     || pr.mergeable == Mergeable::Unknown
                     || tracker.map(|t| t.is_settling()).unwrap_or(false)
                     || tracker
@@ -1299,6 +1330,7 @@ impl App {
                 let mut to_enqueue: Vec<u64> = Vec::new();
                 for pr_owned in self.prs.clone() {
                     let pr = &pr_owned;
+                    self.note_unknown_check_states(pr);
                     let ev = evaluate(pr, &me);
                     self.evaluations.insert(pr.number, ev.clone());
                     let has_worker = self.has_active_worker(pr.number);
@@ -1454,6 +1486,7 @@ impl App {
             } else {
                 self.prs.push(snapshot.clone());
             }
+            self.note_unknown_check_states(&snapshot);
             let ev = evaluate(&snapshot, self.me.as_deref().unwrap_or(""));
             self.evaluations.insert(snapshot.number, ev.clone());
             let ctx = DecideCtx {
@@ -2942,6 +2975,105 @@ mod tests {
             &branch_tx,
         )
         .await;
+    }
+
+    #[test]
+    fn unknown_check_state_logged_once_per_distinct_raw_value() {
+        use crate::domain::test_support::*;
+        let (mut app, _dir) = test_app();
+        let mut pr = base_pr();
+        pr.checks.push(check_raw(
+            "ci",
+            "aaa111",
+            CheckStatus::Completed,
+            Conclusion::Unknown,
+            Some("FUTURE_X"),
+        ));
+        pr.checks.push(check_raw(
+            "ci2",
+            "aaa111",
+            CheckStatus::Unknown,
+            Conclusion::Unknown,
+            Some("FUTURE_X"),
+        ));
+        pr.checks.push(check_raw(
+            "ci3",
+            "aaa111",
+            CheckStatus::Unknown,
+            Conclusion::Unknown,
+            Some("PAUSED_NEW"),
+        ));
+        // Recognised checks never log.
+        pr.checks.push(check(
+            "ok",
+            "aaa111",
+            CheckStatus::Completed,
+            Conclusion::Success,
+        ));
+        app.note_unknown_check_states(&pr);
+        app.note_unknown_check_states(&pr);
+        let warnings: Vec<_> = app
+            .logs
+            .iter()
+            .filter(|e| e.message.contains("unrecognised CI check state"))
+            .collect();
+        assert_eq!(
+            warnings.len(),
+            2,
+            "one per distinct raw value: {:?}",
+            app.logs
+        );
+        assert!(
+            warnings[0].message.contains("FUTURE_X"),
+            "{}",
+            warnings[0].message
+        );
+        assert!(
+            warnings[1].message.contains("PAUSED_NEW"),
+            "{}",
+            warnings[1].message
+        );
+        assert_eq!(warnings[0].pr, Some(pr.number));
+        // A different PR with an already-seen value does not re-log.
+        let mut pr2 = base_pr();
+        pr2.number = 43;
+        pr2.checks.push(check_raw(
+            "ci",
+            "aaa111",
+            CheckStatus::Completed,
+            Conclusion::Unknown,
+            Some("FUTURE_X"),
+        ));
+        app.note_unknown_check_states(&pr2);
+        assert_eq!(
+            app.logs
+                .iter()
+                .filter(|e| e.message.contains("unrecognised CI check state"))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn waiting_filter_includes_unusual_terminal_prs() {
+        use crate::domain::test_support::*;
+        let (app, _dir) = test_app();
+        let mut pr = base_pr();
+        pr.checks.push(check(
+            "ci",
+            "aaa111",
+            CheckStatus::Completed,
+            Conclusion::Cancelled,
+        ));
+        assert!(app.filter_matches(Filter::Waiting, &pr));
+        let mut clean = base_pr();
+        clean.checks.push(check(
+            "ci",
+            "aaa111",
+            CheckStatus::Completed,
+            Conclusion::Success,
+        ));
+        assert!(!app.filter_matches(Filter::Waiting, &clean));
     }
 
     #[tokio::test]

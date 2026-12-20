@@ -244,6 +244,10 @@ pub fn record_outcome(tracker: &mut TrackerState, outcome: &WorkerOutcome, now: 
 
 /// The settlement gate (spec §8.2): every check on the new head terminal
 /// AND mergeable no longer UNKNOWN. Nothing bypasses this gate.
+/// "Terminal" includes unusual-terminal/unknown checks: opening the
+/// gate only allows re-evaluation (a genuine failure elsewhere may
+/// dispatch); it does not settle clean — clean additionally requires
+/// every check passing (see `decide`).
 pub fn settlement_gate_open(pr: &PullRequestSnapshot) -> bool {
     pr.all_current_checks_terminal() && pr.mergeable != Mergeable::Unknown
 }
@@ -309,7 +313,12 @@ pub fn decide(
     }
 
     if !ev.is_actionable() {
-        let settled_clean = pr.all_current_checks_terminal()
+        // Clean settle requires every current check *passing*, not
+        // merely terminal: an unusual-terminal-only PR (cancelled /
+        // stale / action-required / unknown conclusion) must not end
+        // its episode as Waiting Merge. An empty rollup is vacuously
+        // passing (nothing blocking).
+        let settled_clean = pr.all_current_checks_passing()
             && pr.mergeable == Mergeable::Mergeable
             && !ev.carry_over;
         if settled_clean {
@@ -325,6 +334,13 @@ pub fn decide(
         }
         if tracker.phase == Phase::WaitingMerge {
             tracker.phase = Phase::Active;
+        }
+        // Name the unusual state only when nothing is pending —
+        // mirrors the UI's pending-first precedence (`Waiting CI`).
+        if !pr.has_pending_current_checks() {
+            if let Some(c) = pr.dominant_unusual_check() {
+                return Decision::Wait(format!("unusual CI state: {}", c.state_word()));
+            }
         }
         return Decision::Wait("no actionable reasons".into());
     }
@@ -472,7 +488,7 @@ mod tests {
         t.phase = Phase::Settling;
         t.settling_started_at = Some(now);
         // Checks still pending on new head.
-        pr.checks[0].status = CheckStatus::NotCompleted;
+        pr.checks[0].status = CheckStatus::InProgress;
         pr.checks[0].conclusion = Conclusion::Unknown;
         let ev = evaluate(&pr, "me");
         assert!(matches!(
@@ -507,12 +523,221 @@ mod tests {
         t.settling_started_at = Some(now - chrono::Duration::minutes(45));
         assert!(t.settling_timed_out(now, 30));
         let mut pr = failing_pr();
-        pr.checks[0].status = CheckStatus::NotCompleted;
+        pr.checks[0].status = CheckStatus::InProgress;
         let ev = evaluate(&pr, "me");
         assert!(matches!(
             decide(&mut t, &pr, &ev, &ctx(now), DispatchSource::Auto),
             Decision::Wait(_)
         ));
+    }
+
+    fn pr_with_check(status: CheckStatus, conclusion: Conclusion) -> PullRequestSnapshot {
+        let mut pr = base_pr();
+        pr.checks.push(check("ci", "aaa111", status, conclusion));
+        pr
+    }
+
+    #[test]
+    fn unusual_only_pr_never_settles_clean_or_dispatches() {
+        let now = Utc::now();
+        for conclusion in [
+            Conclusion::ActionRequired,
+            Conclusion::Cancelled,
+            Conclusion::Stale,
+            Conclusion::Unknown,
+        ] {
+            let pr = pr_with_check(CheckStatus::Completed, conclusion);
+            assert_eq!(pr.mergeable, Mergeable::Mergeable);
+            let ev = evaluate(&pr, "me");
+            assert!(!ev.is_actionable(), "{conclusion:?}");
+            for source in [DispatchSource::Auto, DispatchSource::Manual] {
+                let mut t = TrackerState::new(42);
+                match decide(&mut t, &pr, &ev, &ctx(now), source) {
+                    Decision::Wait(why) => assert!(
+                        why.contains("unusual CI state"),
+                        "{conclusion:?}/{source:?}: {why}"
+                    ),
+                    Decision::Dispatch => panic!("{conclusion:?} must never dispatch"),
+                }
+                assert_eq!(t.phase, Phase::Active, "{conclusion:?}");
+                assert!(!t.episode_ended, "{conclusion:?}");
+                assert_eq!(t.auto_rounds_used, 0, "{conclusion:?}");
+            }
+        }
+        // Unknown *status* (future GitHub value) behaves the same.
+        let pr = pr_with_check(CheckStatus::Unknown, Conclusion::Unknown);
+        let ev = evaluate(&pr, "me");
+        let mut t = TrackerState::new(42);
+        assert!(matches!(
+            decide(&mut t, &pr, &ev, &ctx(now), DispatchSource::Auto),
+            Decision::Wait(_)
+        ));
+        assert_eq!(t.phase, Phase::Active);
+        assert!(!t.episode_ended);
+    }
+
+    #[test]
+    fn pending_plus_unusual_wait_reason_names_pending_not_unusual() {
+        // Pending-first precedence, mirroring the UI label: with a
+        // pending check present the wait reason must not name the
+        // unusual check.
+        let now = Utc::now();
+        let mut pr = base_pr();
+        pr.checks.push(check(
+            "gate",
+            "aaa111",
+            CheckStatus::Waiting,
+            Conclusion::Unknown,
+        ));
+        pr.checks.push(check(
+            "ci",
+            "aaa111",
+            CheckStatus::Completed,
+            Conclusion::Cancelled,
+        ));
+        let ev = evaluate(&pr, "me");
+        assert!(!ev.is_actionable());
+        for source in [DispatchSource::Auto, DispatchSource::Manual] {
+            let mut t = TrackerState::new(42);
+            match decide(&mut t, &pr, &ev, &ctx(now), source) {
+                Decision::Wait(why) => {
+                    assert_eq!(why, "no actionable reasons", "{source:?}: {why}")
+                }
+                Decision::Dispatch => panic!("pending+unusual must never dispatch"),
+            }
+            assert_eq!(t.phase, Phase::Active);
+            assert!(!t.episode_ended);
+        }
+    }
+
+    #[test]
+    fn unusual_does_not_block_settlement_gate_for_genuine_failure() {
+        let now = Utc::now();
+        // Settling: unusual-terminal checks open the gate (settlement
+        // bookkeeping completes) but do NOT end the episode clean.
+        let mut t = TrackerState::new(42);
+        t.phase = Phase::Settling;
+        t.settling_started_at = Some(now);
+        t.settling_new_sha = Some("aaa111".into());
+        let pr = pr_with_check(CheckStatus::Completed, Conclusion::Cancelled);
+        let ev = evaluate(&pr, "me");
+        assert!(settlement_gate_open(&pr));
+        assert!(matches!(
+            decide(&mut t, &pr, &ev, &ctx(now), DispatchSource::Auto),
+            Decision::Wait(_)
+        ));
+        assert!(!t.is_settling());
+        assert_eq!(t.phase, Phase::Active);
+        assert!(!t.episode_ended);
+        // Failure + unusual alongside: still dispatches on the failure.
+        let mut pr2 = base_pr();
+        pr2.checks.push(check(
+            "ci",
+            "aaa111",
+            CheckStatus::Completed,
+            Conclusion::Failure,
+        ));
+        pr2.checks.push(check(
+            "deploy",
+            "aaa111",
+            CheckStatus::Completed,
+            Conclusion::ActionRequired,
+        ));
+        let ev2 = evaluate(&pr2, "me");
+        assert!(ev2.is_actionable());
+        let mut t2 = TrackerState::new(42);
+        assert_eq!(
+            decide(&mut t2, &pr2, &ev2, &ctx(now), DispatchSource::Auto),
+            Decision::Dispatch
+        );
+        assert_eq!(
+            decide(&mut t2, &pr2, &ev2, &ctx(now), DispatchSource::Manual),
+            Decision::Dispatch
+        );
+    }
+
+    #[test]
+    fn pending_statuses_still_block_settlement_gate() {
+        let now = Utc::now();
+        for status in [
+            CheckStatus::Queued,
+            CheckStatus::InProgress,
+            CheckStatus::Requested,
+            CheckStatus::Waiting,
+            CheckStatus::Pending,
+            CheckStatus::Expected,
+        ] {
+            let mut t = TrackerState::new(42);
+            t.phase = Phase::Settling;
+            t.settling_started_at = Some(now);
+            let pr = pr_with_check(status, Conclusion::Unknown);
+            assert!(!settlement_gate_open(&pr), "{status:?}");
+            let ev = evaluate(&pr, "me");
+            assert!(matches!(
+                decide(&mut t, &pr, &ev, &ctx(now), DispatchSource::Auto),
+                Decision::Wait(_)
+            ));
+            assert!(t.is_settling(), "{status:?} must stay settling");
+        }
+    }
+
+    #[test]
+    fn skipped_and_neutral_only_pr_settles_clean() {
+        let now = Utc::now();
+        for conclusion in [
+            Conclusion::Skipped,
+            Conclusion::Neutral,
+            Conclusion::Success,
+        ] {
+            let pr = pr_with_check(CheckStatus::Completed, conclusion);
+            let ev = evaluate(&pr, "me");
+            let mut t = TrackerState::new(42);
+            assert!(matches!(
+                decide(&mut t, &pr, &ev, &ctx(now), DispatchSource::Auto),
+                Decision::Wait(_)
+            ));
+            assert_eq!(t.phase, Phase::WaitingMerge, "{conclusion:?}");
+            assert!(t.episode_ended, "{conclusion:?}");
+        }
+        // Mixed success + skipped is still clean.
+        let mut pr = base_pr();
+        pr.checks.push(check(
+            "a",
+            "aaa111",
+            CheckStatus::Completed,
+            Conclusion::Success,
+        ));
+        pr.checks.push(check(
+            "b",
+            "aaa111",
+            CheckStatus::Completed,
+            Conclusion::Skipped,
+        ));
+        let ev = evaluate(&pr, "me");
+        let mut t = TrackerState::new(42);
+        assert!(matches!(
+            decide(&mut t, &pr, &ev, &ctx(now), DispatchSource::Auto),
+            Decision::Wait(_)
+        ));
+        assert_eq!(t.phase, Phase::WaitingMerge);
+    }
+
+    #[test]
+    fn unusual_only_pr_unends_waiting_merge_episode() {
+        // A tracker persisted as WaitingMerge by the old buggy
+        // classification self-heals on the next decide(): phase resets
+        // to Active and the episode is not treated as ended-clean.
+        let now = Utc::now();
+        let mut t = TrackerState::new(42);
+        t.phase = Phase::WaitingMerge;
+        t.episode_ended = true;
+        let pr = pr_with_check(CheckStatus::Completed, Conclusion::Stale);
+        let ev = evaluate(&pr, "me");
+        assert!(matches!(
+            decide(&mut t, &pr, &ev, &ctx(now), DispatchSource::Auto),
+            Decision::Wait(_)
+        ));
+        assert_eq!(t.phase, Phase::Active);
     }
 
     #[test]
@@ -829,7 +1054,7 @@ mod tests {
         t.settling_new_sha = Some("bbb222".into());
         t.auto_rounds_used = 3;
         let mut gated = failing_pr();
-        gated.checks[0].status = CheckStatus::NotCompleted;
+        gated.checks[0].status = CheckStatus::InProgress;
         gated.checks[0].conclusion = Conclusion::Unknown;
         gated.mergeable = Mergeable::Unknown;
         let ev_gated = evaluate(&gated, "me");

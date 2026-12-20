@@ -638,25 +638,36 @@ impl GithubClient {
         for node in &raw.status_check_rollup {
             match node.typename.as_str() {
                 "CheckRun" => {
-                    let status = if node.status.as_deref() == Some("COMPLETED") {
-                        CheckStatus::Completed
+                    let status = CheckStatus::from_gh_check_run(node.status.as_deref());
+                    let conclusion = Conclusion::from_gh(node.conclusion.as_deref().unwrap_or(""));
+                    // Preserve the raw string only for unrecognised
+                    // values (unknown status, or a completed check with
+                    // an unknown/missing conclusion) so Details can name
+                    // it and the app can log it once per distinct value.
+                    let raw_state = if status == CheckStatus::Unknown {
+                        Some(node.status.clone().unwrap_or_default())
+                    } else if status == CheckStatus::Completed && conclusion == Conclusion::Unknown
+                    {
+                        Some(node.conclusion.clone().unwrap_or_default())
                     } else {
-                        CheckStatus::NotCompleted
+                        None
                     };
                     checks.push(Check {
                         name: node.name.clone().unwrap_or_default(),
                         status,
-                        conclusion: Conclusion::from_gh(node.conclusion.as_deref().unwrap_or("")),
+                        conclusion,
                         head_sha: raw.head_ref_oid.clone(),
                         completed_at: parse_ts(&node.completed_at),
+                        raw_state,
                     });
                 }
                 "StatusContext" => {
-                    let state = node.state.as_deref().unwrap_or("");
-                    let (status, conclusion) = match state {
-                        "SUCCESS" => (CheckStatus::Completed, Conclusion::Success),
-                        "FAILURE" | "ERROR" => (CheckStatus::Completed, Conclusion::Failure),
-                        _ => (CheckStatus::NotCompleted, Conclusion::Unknown),
+                    let (status, conclusion) =
+                        CheckStatus::from_gh_status_context(node.state.as_deref());
+                    let raw_state = if status == CheckStatus::Unknown {
+                        Some(node.state.clone().unwrap_or_default())
+                    } else {
+                        None
                     };
                     checks.push(Check {
                         name: node.context.clone().unwrap_or_default(),
@@ -664,6 +675,7 @@ impl GithubClient {
                         conclusion,
                         head_sha: raw.head_ref_oid.clone(),
                         completed_at: parse_ts(&node.created_at),
+                        raw_state,
                     });
                 }
                 _ => {}
@@ -902,6 +914,242 @@ mod tests {
             raws[0].status_check_rollup[0].conclusion.as_deref(),
             Some("FAILURE")
         );
+    }
+
+    #[test]
+    fn enrich_classifies_every_checkrun_and_statuscontext_state() {
+        use crate::command::fake::FakeRunner;
+        let nodes = [
+            r#"{"__typename":"CheckRun","name":"queued","status":"QUEUED"}"#,
+            r#"{"__typename":"CheckRun","name":"inprog","status":"IN_PROGRESS"}"#,
+            r#"{"__typename":"CheckRun","name":"requested","status":"REQUESTED"}"#,
+            r#"{"__typename":"CheckRun","name":"waiting","status":"WAITING"}"#,
+            r#"{"__typename":"CheckRun","name":"pending","status":"PENDING"}"#,
+            r#"{"__typename":"CheckRun","name":"ok","status":"COMPLETED","conclusion":"SUCCESS"}"#,
+            r#"{"__typename":"CheckRun","name":"skip","status":"COMPLETED","conclusion":"SKIPPED"}"#,
+            r#"{"__typename":"CheckRun","name":"neutral","status":"COMPLETED","conclusion":"NEUTRAL"}"#,
+            r#"{"__typename":"CheckRun","name":"fail","status":"COMPLETED","conclusion":"FAILURE"}"#,
+            r#"{"__typename":"CheckRun","name":"timeout","status":"COMPLETED","conclusion":"TIMED_OUT"}"#,
+            r#"{"__typename":"CheckRun","name":"startup","status":"COMPLETED","conclusion":"STARTUP_FAILURE"}"#,
+            r#"{"__typename":"CheckRun","name":"action","status":"COMPLETED","conclusion":"ACTION_REQUIRED"}"#,
+            r#"{"__typename":"CheckRun","name":"cancelled","status":"COMPLETED","conclusion":"CANCELLED"}"#,
+            r#"{"__typename":"CheckRun","name":"stale","status":"COMPLETED","conclusion":"STALE"}"#,
+            r#"{"__typename":"CheckRun","name":"futureconc","status":"COMPLETED","conclusion":"FUTURE_X"}"#,
+            r#"{"__typename":"CheckRun","name":"noconc","status":"COMPLETED"}"#,
+            r#"{"__typename":"CheckRun","name":"futurestatus","status":"FUTURE_STATUS"}"#,
+            r#"{"__typename":"StatusContext","context":"ctx-ok","state":"SUCCESS"}"#,
+            r#"{"__typename":"StatusContext","context":"ctx-fail","state":"FAILURE"}"#,
+            r#"{"__typename":"StatusContext","context":"ctx-err","state":"ERROR"}"#,
+            r#"{"__typename":"StatusContext","context":"ctx-pend","state":"PENDING"}"#,
+            r#"{"__typename":"StatusContext","context":"ctx-exp","state":"EXPECTED"}"#,
+            r#"{"__typename":"StatusContext","context":"ctx-future","state":"FUTURE_STATE"}"#,
+            r#"{"__typename":"SomethingElse","name":"ignored"}"#,
+        ];
+        let json = format!(
+            r#"{{"number":7,"title":"T","url":"u","author":{{"login":"me"}},
+              "isDraft":false,"state":"OPEN","headRefName":"f","headRefOid":"abc",
+              "headRepository":{{"name":"repo"}},"headRepositoryOwner":{{"login":"me"}},
+              "isCrossRepository":false,"maintainerCanModify":true,"baseRefName":"main",
+              "mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":null,
+              "reviews":[],"statusCheckRollup":[{}],"updatedAt":"2026-01-01T00:00:00Z"}}"#,
+            nodes.join(",")
+        );
+        let raw: RawPr = serde_json::from_str(&json).unwrap();
+        let client = GithubClient::new(
+            Arc::new(FakeRunner::new()),
+            RepositoryId::new("github.com", "me", "repo"),
+        );
+        // detail=None only affects details_ok, never the checks.
+        let pr = client.enrich(raw, Utc::now(), None, true);
+        let by_name = |n: &str| {
+            pr.checks.iter().find(|c| c.name == n).unwrap_or_else(|| {
+                panic!(
+                    "check {n} missing from {:?}",
+                    pr.checks.iter().map(|c| &c.name).collect::<Vec<_>>()
+                )
+            })
+        };
+        for (name, status, conclusion, raw_state, class) in [
+            (
+                "queued",
+                CheckStatus::Queued,
+                Conclusion::Unknown,
+                None,
+                CheckClass::Pending,
+            ),
+            (
+                "inprog",
+                CheckStatus::InProgress,
+                Conclusion::Unknown,
+                None,
+                CheckClass::Pending,
+            ),
+            (
+                "requested",
+                CheckStatus::Requested,
+                Conclusion::Unknown,
+                None,
+                CheckClass::Pending,
+            ),
+            (
+                "waiting",
+                CheckStatus::Waiting,
+                Conclusion::Unknown,
+                None,
+                CheckClass::Pending,
+            ),
+            (
+                "pending",
+                CheckStatus::Pending,
+                Conclusion::Unknown,
+                None,
+                CheckClass::Pending,
+            ),
+            (
+                "ok",
+                CheckStatus::Completed,
+                Conclusion::Success,
+                None,
+                CheckClass::Passing,
+            ),
+            (
+                "skip",
+                CheckStatus::Completed,
+                Conclusion::Skipped,
+                None,
+                CheckClass::Passing,
+            ),
+            (
+                "neutral",
+                CheckStatus::Completed,
+                Conclusion::Neutral,
+                None,
+                CheckClass::Passing,
+            ),
+            (
+                "fail",
+                CheckStatus::Completed,
+                Conclusion::Failure,
+                None,
+                CheckClass::Failing,
+            ),
+            (
+                "timeout",
+                CheckStatus::Completed,
+                Conclusion::TimedOut,
+                None,
+                CheckClass::Failing,
+            ),
+            (
+                "startup",
+                CheckStatus::Completed,
+                Conclusion::StartupFailure,
+                None,
+                CheckClass::Failing,
+            ),
+            (
+                "action",
+                CheckStatus::Completed,
+                Conclusion::ActionRequired,
+                None,
+                CheckClass::UnusualTerminal,
+            ),
+            (
+                "cancelled",
+                CheckStatus::Completed,
+                Conclusion::Cancelled,
+                None,
+                CheckClass::UnusualTerminal,
+            ),
+            (
+                "stale",
+                CheckStatus::Completed,
+                Conclusion::Stale,
+                None,
+                CheckClass::UnusualTerminal,
+            ),
+            (
+                "futureconc",
+                CheckStatus::Completed,
+                Conclusion::Unknown,
+                Some("FUTURE_X"),
+                CheckClass::UnusualTerminal,
+            ),
+            (
+                "noconc",
+                CheckStatus::Completed,
+                Conclusion::Unknown,
+                Some(""),
+                CheckClass::UnusualTerminal,
+            ),
+            (
+                "futurestatus",
+                CheckStatus::Unknown,
+                Conclusion::Unknown,
+                Some("FUTURE_STATUS"),
+                CheckClass::UnusualTerminal,
+            ),
+            (
+                "ctx-ok",
+                CheckStatus::Completed,
+                Conclusion::Success,
+                None,
+                CheckClass::Passing,
+            ),
+            (
+                "ctx-fail",
+                CheckStatus::Completed,
+                Conclusion::Failure,
+                None,
+                CheckClass::Failing,
+            ),
+            (
+                "ctx-err",
+                CheckStatus::Completed,
+                Conclusion::Failure,
+                None,
+                CheckClass::Failing,
+            ),
+            (
+                "ctx-pend",
+                CheckStatus::Pending,
+                Conclusion::Unknown,
+                None,
+                CheckClass::Pending,
+            ),
+            (
+                "ctx-exp",
+                CheckStatus::Expected,
+                Conclusion::Unknown,
+                None,
+                CheckClass::Pending,
+            ),
+            (
+                "ctx-future",
+                CheckStatus::Unknown,
+                Conclusion::Unknown,
+                Some("FUTURE_STATE"),
+                CheckClass::UnusualTerminal,
+            ),
+        ] {
+            let c = by_name(name);
+            assert_eq!(
+                (
+                    c.status,
+                    c.conclusion,
+                    c.raw_state.as_deref(),
+                    c.classification()
+                ),
+                (status, conclusion, raw_state, class),
+                "check {name}"
+            );
+        }
+        // Unknown __typename nodes stay ignored; pending words survive.
+        assert!(pr.checks.iter().all(|c| c.name != "ignored"));
+        assert_eq!(by_name("waiting").state_word(), "waiting");
+        assert_eq!(by_name("ctx-exp").state_word(), "expected");
+        assert_eq!(by_name("futureconc").state_word(), "unknown: FUTURE_X");
+        assert_eq!(by_name("action").state_word(), "action_required");
     }
 
     #[test]
