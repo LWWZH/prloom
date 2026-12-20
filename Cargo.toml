@@ -14,6 +14,8 @@ repository = "https://github.com/LWWZH/prloom"
 readme = "README.md"
 keywords = ["github", "pull-requests", "tui", "automation", "ai-agents"]
 categories = ["command-line-utilities", "development-tools"]
+# Marketing assets / landing page are not shipped in the crate tarball.
+exclude = ["docs/**"]
 
 [dependencies]
 ratatui = "0.30"
