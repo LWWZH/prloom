@@ -155,7 +155,7 @@ pub const STATUS_INFO_TTL: Duration = Duration::from_secs(10);
 /// the viewport height) keeps key handling free of draw-loop state.
 pub const PAGE_STEP: usize = 10;
 
-/// Keys that trigger an action (resolve/auto/refresh) and therefore
+/// Keys that trigger an action (resolve/auto/refresh/open) and therefore
 /// deserve feedback even in states where they cannot run.
 fn is_action_key(code: KeyCode) -> bool {
     matches!(
@@ -164,8 +164,42 @@ fn is_action_key(code: KeyCode) -> bool {
             | KeyCode::Char('A')
             | KeyCode::Char('a')
             | KeyCode::Char('f')
+            | KeyCode::Char('o')
             | KeyCode::F(5)
     )
+}
+
+type BrowserOpener = Arc<dyn Fn(&str) -> std::io::Result<()> + Send + Sync>;
+
+/// Spawn the platform browser opener for `url` (the documented
+/// exception to spawning via `command.rs`; kept here so short-lived
+/// command routing stays untouched). Returns the spawn result instead
+/// of discarding it so callers can surface failures. Dropping the
+/// returned `Child` is fine: the opener process continues on its own.
+fn spawn_platform_opener(url: &str) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn()?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(url).spawn()?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open").arg(url).spawn()?;
+    }
+    #[cfg(not(any(windows, target_os = "macos", unix)))]
+    {
+        let _ = url;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "no browser opener for this platform",
+        ));
+    }
+    Ok(())
 }
 
 struct WorktreeScanOutcome {
@@ -260,6 +294,9 @@ async fn delete_worktree_dir_logged(dest: PathBuf, cleanup_log: PathBuf) -> std:
 
 pub struct App {
     runner: Arc<dyn CommandRunner>,
+    /// Browser opener for the `o` action (injectable so tests never
+    /// launch a real browser); defaults to `spawn_platform_opener`.
+    browser_opener: BrowserOpener,
     cwd: PathBuf,
     pub tab: Tab,
     pub fatal_error: Option<String>,
@@ -353,6 +390,7 @@ impl App {
     pub fn new(cwd: PathBuf) -> Self {
         Self {
             runner: Arc::new(TokioCommandRunner),
+            browser_opener: Arc::new(spawn_platform_opener),
             cwd,
             tab: Tab::Dashboard,
             fatal_error: None,
@@ -1927,22 +1965,29 @@ impl App {
         self.spawn_revalidations(reval_tx);
     }
 
-    fn open_selected_pr(&self) {
-        if let Some(pr) = self.selected_pr() {
-            let url = pr.url.clone();
-            #[cfg(windows)]
-            {
-                let _ = std::process::Command::new("rundll32")
-                    .args(["url.dll,FileProtocolHandler", &url])
-                    .spawn();
-            }
-            #[cfg(target_os = "macos")]
-            {
-                let _ = std::process::Command::new("open").arg(&url).spawn();
-            }
-            #[cfg(all(unix, not(target_os = "macos")))]
-            {
-                let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+    fn open_selected_pr(&mut self) {
+        // Clone out of `prs` first: the feedback paths below mutate
+        // `self` (status/logs), so no borrow of the selected PR may
+        // live across them.
+        let selected = self
+            .selected_pr()
+            .map(|pr| (pr.number, pr.url.clone()))
+            .filter(|(_, url)| !url.trim().is_empty());
+        let Some((number, url)) = selected else {
+            self.log_warn(None, "open in browser: no PR selected");
+            self.set_status("⚠ No PR selected — nothing to open");
+            return;
+        };
+        match (self.browser_opener)(&url) {
+            Ok(()) => self.set_status(format!("Opening PR #{number} in browser…")),
+            Err(e) => {
+                self.log_error(
+                    Some(number),
+                    format!("failed to open PR #{number} in browser ({url}): {e}"),
+                );
+                self.set_status(format!(
+                    "⚠ Failed to open PR #{number} in browser — see Logs"
+                ));
             }
         }
     }
@@ -2024,7 +2069,10 @@ impl App {
                     self.set_status("retrying repository detection…");
                     self.spawn_prep(prep_tx);
                 }
-                KeyCode::Char('A') | KeyCode::Char('a') | KeyCode::Char('f') => {
+                KeyCode::Char('A')
+                | KeyCode::Char('a')
+                | KeyCode::Char('f')
+                | KeyCode::Char('o') => {
                     self.set_status("unavailable — repository error (r retry · q quit)");
                 }
                 _ => {}
@@ -2785,6 +2833,172 @@ mod tests {
             app.status_message.as_deref(),
             Some("help open — press ? to close, then retry")
         );
+    }
+
+    /// Replace the browser opener with a recording stub so `o` tests
+    /// never launch a real browser. Returns the URLs it was given.
+    fn stub_opener(app: &mut App, fail: bool) -> Arc<std::sync::Mutex<Vec<String>>> {
+        let opened = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&opened);
+        app.browser_opener = Arc::new(move |url: &str| {
+            recorder.lock().unwrap().push(url.to_string());
+            if fail {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "stub opener failure",
+                ))
+            } else {
+                Ok(())
+            }
+        });
+        opened
+    }
+
+    #[tokio::test]
+    async fn open_with_no_pr_selected_warns_and_logs_without_opening() {
+        let (mut app, _dir) = test_app();
+        let opened = stub_opener(&mut app, false);
+        press_key(&mut app, KeyCode::Char('o')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("⚠ No PR selected — nothing to open")
+        );
+        let entry = app.logs.back().expect("no-selection must be logged");
+        assert_eq!(entry.level, LogLevel::Warn);
+        assert_eq!(entry.pr, None);
+        assert!(
+            entry.message.contains("no PR selected"),
+            "log should explain: {}",
+            entry.message
+        );
+        assert!(opened.lock().unwrap().is_empty(), "opener must not run");
+    }
+
+    #[tokio::test]
+    async fn open_selected_pr_success_calls_opener_with_selected_url_and_status() {
+        let (mut app, _dir) = test_app();
+        app.prs = vec![crate::domain::test_support::base_pr()];
+        let opened = stub_opener(&mut app, false);
+        press_key(&mut app, KeyCode::Char('o')).await;
+        assert_eq!(
+            opened.lock().unwrap().as_slice(),
+            ["https://github.com/me/repo/pull/42"],
+            "only the selected PR's URL may be opened"
+        );
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("Opening PR #42 in browser…")
+        );
+        assert!(
+            app.logs
+                .iter()
+                .all(|e| !(e.level == LogLevel::Error && e.pr == Some(42))),
+            "success must not log an error for PR #42"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_selected_pr_failure_logs_error_and_warns() {
+        let (mut app, _dir) = test_app();
+        app.prs = vec![crate::domain::test_support::base_pr()];
+        let opened = stub_opener(&mut app, true);
+        press_key(&mut app, KeyCode::Char('o')).await;
+        assert_eq!(
+            opened.lock().unwrap().as_slice(),
+            ["https://github.com/me/repo/pull/42"],
+            "the selected PR's URL was attempted"
+        );
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("⚠ Failed to open PR #42 in browser — see Logs")
+        );
+        let entry = app.logs.back().expect("opener failure must be logged");
+        assert_eq!(entry.level, LogLevel::Error);
+        assert_eq!(entry.pr, Some(42));
+        assert!(
+            entry.message.contains("#42") && entry.message.contains("stub opener failure"),
+            "log should name the PR and the platform error: {}",
+            entry.message
+        );
+    }
+
+    #[tokio::test]
+    async fn open_key_in_guarded_states_sets_status_without_opening() {
+        assert!(is_action_key(KeyCode::Char('o')));
+        let (mut app, _dir) = test_app();
+        app.prs = vec![crate::domain::test_support::base_pr()];
+        let opened = stub_opener(&mut app, false);
+
+        app.init_in_flight = true;
+        press_key(&mut app, KeyCode::Char('o')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("not ready — still preparing… (q to quit)")
+        );
+
+        app.init_in_flight = false;
+        app.help = true;
+        press_key(&mut app, KeyCode::Char('o')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("help open — press ? to close, then retry")
+        );
+
+        app.help = false;
+        app.shutting_down = true;
+        press_key(&mut app, KeyCode::Char('o')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("shutting down — actions unavailable (q again to force)")
+        );
+
+        app.shutting_down = false;
+        app.fatal_error = Some("no repo".into());
+        press_key(&mut app, KeyCode::Char('o')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("unavailable — repository error (r retry · q quit)")
+        );
+
+        assert!(
+            opened.lock().unwrap().is_empty(),
+            "guards must answer `o` without opening anything"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_key_preserves_search_typing_and_cleanup_modal() {
+        let (mut app, _dir) = test_app();
+        app.prs = vec![crate::domain::test_support::base_pr()];
+        let opened = stub_opener(&mut app, false);
+
+        // While searching, `o` is query text, not the open action.
+        app.search_active = true;
+        press_key(&mut app, KeyCode::Char('o')).await;
+        assert_eq!(app.search, "o");
+        assert!(opened.lock().unwrap().is_empty());
+
+        // In the cleanup modal, any non-confirm key cancels it.
+        app.search_active = false;
+        app.show_cleanup_confirm = true;
+        press_key(&mut app, KeyCode::Char('o')).await;
+        assert!(!app.show_cleanup_confirm);
+        assert_eq!(app.status_message.as_deref(), Some("cleanup cancelled"));
+        assert!(opened.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn open_key_on_non_dashboard_tab_gives_feedback_without_opening() {
+        let (mut app, _dir) = test_app();
+        app.prs = vec![crate::domain::test_support::base_pr()];
+        let opened = stub_opener(&mut app, false);
+        app.tab = Tab::Logs;
+        press_key(&mut app, KeyCode::Char('o')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("key `o` has no action here — press ? for help")
+        );
+        assert!(opened.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -198,7 +198,7 @@ Four tabs — press `1`–`4`, or `Tab` / `Shift+Tab` to cycle:
 
 | Tab | Purpose |
 |---|---|
-| **Dashboard** (`1`) | Your open PRs, actionable ones first. Filter chips with counts (click-free toggles below), `/` search over number/title/head/base branch, `↑↓`/`j`/`k` select, `PgUp`/`PgDn` page, `Home`/`End` first/last, `Enter` expands/collapses Details (paging then scrolls the details pane instead of the selection), `f`/`F5` refresh, `o` open the PR in a browser |
+| **Dashboard** (`1`) | Your open PRs, actionable ones first. Filter chips with counts (click-free toggles below), `/` search over number/title/head/base branch, `↑↓`/`j`/`k` select, `PgUp`/`PgDn` page, `Home`/`End` first/last, `Enter` expands/collapses Details (paging then scrolls the details pane instead of the selection), `f`/`F5` refresh, `o` open the PR in a browser (the expanded Details pane shows an `[ Open PR #N in browser (o) ]` button; success/failure is confirmed in the status bar, with failures also logged) |
 | **In Progress** (`2`) | Running and queued workers with round, source, stage, and duration; the latest worker output (`Enter` toggles compact/full tail); the Worktrees pane listing every Prloom-managed worktree as running / deleting / orphan / registered-but-missing. `↑↓` selects running workers first, then queued PRs; `x` (or `c`) cancels the selected entry |
 | **Logs** (`3`) | Newest-first in-app event log. `↑↓` scrolls (offset 0 = newest; `Home` = newest, `End` = oldest), `p` filters to the selected PR, `a` shows all |
 | **Settings** (`4`) | Adjustable settings (saved immediately) plus read-only repository, dependency, and data-path status |

@@ -240,16 +240,31 @@ fn draw_banner(frame: &mut Frame, app: &App, area: Rect, compact: bool) {
 pub fn draw(frame: &mut Frame, app: &App) {
     let size = frame.area();
     if let Some(err) = &app.fatal_error {
-        let p = Paragraph::new(vec![
+        let mut lines = vec![
             Line::from(Span::styled("Prloom cannot start in this directory", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD))),
             Line::from(""),
             Line::from(err.clone()),
             Line::from(""),
             Line::from("Prloom must run inside a cloned GitHub repository with an `upstream` or `origin` remote."),
             Line::from("Press `r` to retry detection, `q` to quit."),
-        ])
-        .block(styled_block(" Repository error "))
-        .wrap(Wrap { trim: false });
+        ];
+        // Action keys answered in this state (A/a/f/o) set a status
+        // message; the status bar is not drawn here, so surface it
+        // in the fatal screen itself or the feedback is invisible.
+        if let Some(msg) = &app.status_message {
+            let style = if msg.starts_with('⚠') {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Cyan)
+            };
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(msg.clone(), style)));
+        }
+        let p = Paragraph::new(lines)
+            .block(styled_block(" Repository error "))
+            .wrap(Wrap { trim: false });
         frame.render_widget(p, size);
         return;
     }
@@ -956,6 +971,28 @@ fn detail_lines(app: &App, pr: &PullRequestSnapshot, width: usize) -> Vec<Line<'
         format!("#{} {} {}", pr.number, pr.title, pr.url),
         bold,
     );
+    if app.detail_expanded {
+        // Labelled affordance for the `o` action. Every tier is still
+        // exactly one logical line (empty when nothing fits), so
+        // `detail_line_count` stays in sync with draw at any width.
+        let full = format!("[ Open PR #{} in browser (o) ]", pr.number);
+        let label = if text_width(&full) <= width {
+            full.as_str()
+        } else if text_width("[ Open in browser (o) ]") <= width {
+            "[ Open in browser (o) ]"
+        } else if text_width("[ Open (o) ]") <= width {
+            "[ Open (o) ]"
+        } else {
+            ""
+        };
+        lines.push(Line::from(Span::styled(
+            truncate(label, width),
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
     push(
         &mut lines,
         format!(
@@ -1744,7 +1781,7 @@ Prloom — @me PR tracker + agent worker dispatcher
 Tabs: 1 Dashboard · 2 In Progress · 3 Logs · 4 Settings (←→ adjust in Settings)
 
 Dashboard: ↑↓/j/k select · PgUp/Dn page · Home/End first/last · Enter details (PgUp/Dn scrolls expanded Details)
-           A toggle auto-resolve (global, persisted, default OFF; lowercase a also works on Dashboard) · f/F5 refresh · o open PR
+           A toggle auto-resolve (global, persisted, default OFF; lowercase a also works on Dashboard) · f/F5 refresh · o open PR in browser (button in expanded Details)
            / search (number/title/branches) · 1..8 filter chips toggle, All clears
 In Progress: ↑↓ select running workers then queued PRs · PgUp/Dn page · x cancel selected (queued: that PR only, no round counted; running: counted, same-signature auto suppressed)
            Enter toggles compact/full worker output (always shows the latest lines).
@@ -2280,6 +2317,97 @@ mod tests {
         assert!(
             scrolled.contains("Stop/wait reason"),
             "scrolling must reveal the stop reason:\n{scrolled}"
+        );
+    }
+
+    #[test]
+    fn open_in_browser_button_shows_in_expanded_details_and_retargets() {
+        let mut app = App::new(PathBuf::from("."));
+        let mut second = actionable_pr();
+        second.number = 43;
+        second.url = "https://github.com/me/repo/pull/43".into();
+        app.prs = vec![actionable_pr(), second];
+        app.detail_expanded = true;
+        let frame = rendered_frame(&app, 80, 24);
+        assert!(
+            frame.contains("[ Open PR #42 in browser (o) ]"),
+            "button for selected PR #42 missing at 80x24:\n{frame}"
+        );
+        // Collapsed Details preview carries no button.
+        app.detail_expanded = false;
+        let frame = rendered_frame(&app, 80, 24);
+        assert!(
+            !frame.contains("[ Open PR #42 in browser (o) ]"),
+            "button must only show in expanded Details:\n{frame}"
+        );
+        // Selecting another PR re-targets the button at that PR.
+        app.detail_expanded = true;
+        app.selected = 1;
+        let frame = rendered_frame(&app, 80, 24);
+        assert!(
+            frame.contains("[ Open PR #43 in browser (o) ]"),
+            "button must re-target selected PR #43:\n{frame}"
+        );
+        assert!(
+            !frame.contains("[ Open PR #42 in browser (o) ]"),
+            "button must not still name PR #42:\n{frame}"
+        );
+    }
+
+    #[test]
+    fn open_in_browser_button_keeps_line_count_in_sync_and_survives_tiny() {
+        let mut app = App::new(PathBuf::from("."));
+        app.prs = vec![actionable_pr()];
+        let collapsed = detail_line_count(&app);
+        app.detail_expanded = true;
+        assert_eq!(
+            detail_line_count(&app),
+            collapsed + 1,
+            "expanded Details adds exactly the button line at any width"
+        );
+        // Full label fits at 40 cols too (inner width 38).
+        for width in [80u16, 40] {
+            let frame = rendered_frame(&app, width, 24);
+            assert!(
+                frame.contains("[ Open PR #42 in browser (o) ]"),
+                "button missing at {width}x24:\n{frame}"
+            );
+        }
+        // Narrower widths fall back to the shorter label tiers
+        // (inner width = terminal width - 2 borders).
+        for (width, expected) in [(26u16, "[ Open in browser (o) ]"), (24, "[ Open (o) ]")] {
+            let frame = rendered_frame(&app, width, 24);
+            assert!(
+                frame.contains(expected),
+                "short-tier button {expected:?} missing at {width}x24:\n{frame}"
+            );
+        }
+        for (w, h) in [(40u16, 10u16), (24, 8), (120, 3)] {
+            let frame = rendered_frame(&app, w, h);
+            assert_eq!(
+                frame.lines().count(),
+                h as usize,
+                "tiny {w}x{h} must render"
+            );
+        }
+    }
+
+    #[test]
+    fn fatal_error_screen_shows_status_message() {
+        // The fatal screen replaces the whole frame (no status bar),
+        // so guard feedback set there must be rendered inline.
+        let mut app = App::new(PathBuf::from("."));
+        app.fatal_error = Some("no repository detected".into());
+        let frame = rendered_frame(&app, 80, 24);
+        assert!(
+            frame.contains("Press `r` to retry detection"),
+            "fatal screen missing instructions:\n{frame}"
+        );
+        app.status_message = Some("unavailable — repository error (r retry · q quit)".into());
+        let frame = rendered_frame(&app, 80, 24);
+        assert!(
+            frame.contains("unavailable — repository error (r retry · q quit)"),
+            "status set in fatal state must be visible on the fatal screen:\n{frame}"
         );
     }
 
