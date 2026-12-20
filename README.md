@@ -365,6 +365,7 @@ serde/serde_json, clap, thiserror, chrono, unicode-width.
 | Full-screen "Repository error" | Not in a git clone, or no `upstream`/`origin` GitHub remote. `cd` into a clone (or pass `--cwd`); press `r` to retry discovery. |
 | `STATE STALE` banner | The last `gh` poll failed — dispatch is paused by design. Check `gh auth status`, network, and rate limits in Logs. |
 | "head repository is not writable" | You lack write permission on the PR's head repository (common for forks); Prloom will never dispatch such a PR. |
+| "Needs Attention (details unavailable)" | The per-PR detail fetch (threads/permissions) failed, so the row is display-only until a later poll succeeds — `r`/auto dispatch waits instead of starting. Check Logs for the fetch error and press `f` to refresh. |
 | Actionable PR never auto-queues | Auto-resolve is probably OFF — check the header banner, press `A` (or `a` on the Dashboard, or use Settings row 1), or press `r` to resolve manually. |
 | "budget exhausted" | The automatic rounds for this episode are used up. Press `R` on the Dashboard (or the `[ Reset rounds (R) ]` button in the expanded Details pane) to reset this PR's counters and suppression for the current episode — automatic dispatch then resumes through the usual gates if auto-resolve is ON. Or press `r` for a manual extra round (still gated), or wait for the PR to settle clean (*Waiting Merge*), which ends the episode. |
 | Worker never starts, queue grows | Concurrency cap reached, or revalidation keeps failing/settling — see In Progress and Logs for the exact gate reason. |

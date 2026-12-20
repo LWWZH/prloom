@@ -592,6 +592,20 @@ impl App {
         self.evaluations.get(&n).cloned()
     }
 
+    /// Actionable count over the listed PRs — the single source the
+    /// header count and the Dashboard tab badge both use, so an
+    /// evaluation with no matching PR can never diverge them (#20).
+    pub fn needs_attention_count(&self) -> usize {
+        self.prs
+            .iter()
+            .filter(|p| {
+                self.evaluation_of(p.number)
+                    .map(|e| e.is_actionable())
+                    .unwrap_or(false)
+            })
+            .count()
+    }
+
     fn has_active_worker(&self, n: u64) -> bool {
         self.workers
             .iter()
@@ -1436,6 +1450,9 @@ impl App {
                     );
                     self.evaluations.remove(n);
                 }
+                // Self-heal evaluations orphaned by any removal path
+                // that bypassed the prune above (e.g. revalidation).
+                self.evaluations.retain(|n, _| new_numbers.contains(n));
                 self.prs = prs;
                 // Evaluate + auto-dispatch decisions.
                 let me = self.me.clone().unwrap_or_default();
@@ -1649,6 +1666,8 @@ impl App {
                 msg.pr_number
             ));
             self.prs.retain(|p| p.number != snapshot.number);
+            // Drop the evaluation too, or the badge outlives the PR.
+            self.evaluations.remove(&snapshot.number);
         }
     }
 
@@ -3294,7 +3313,7 @@ mod tests {
     #[test]
     fn waiting_filter_includes_unusual_terminal_prs() {
         use crate::domain::test_support::*;
-        let (app, _dir) = test_app();
+        let (mut app, _dir) = test_app();
         let mut pr = base_pr();
         pr.checks.push(check(
             "ci",
@@ -3311,6 +3330,19 @@ mod tests {
             Conclusion::Success,
         ));
         assert!(!app.filter_matches(Filter::Waiting, &clean));
+        // ACTION_REQUIRED (#20 finding 3, decided in #18): a worker
+        // cannot approve an environment gate, so it waits — in the
+        // Waiting filter, never Needs Attention.
+        let mut gated = base_pr();
+        gated.checks.push(check(
+            "ci",
+            "aaa111",
+            CheckStatus::Completed,
+            Conclusion::ActionRequired,
+        ));
+        app.evaluations.insert(gated.number, evaluate(&gated, "me"));
+        assert!(app.filter_matches(Filter::Waiting, &gated));
+        assert!(!app.filter_matches(Filter::NeedsAttention, &gated));
     }
 
     #[tokio::test]
@@ -4262,6 +4294,62 @@ mod tests {
         assert_eq!(
             app.status_message.as_deref(),
             Some("PR #42 not started: waiting merge")
+        );
+    }
+
+    #[test]
+    fn closed_revalidation_removes_evaluation() {
+        use crate::domain::test_support::*;
+        let (mut app, _dir) = test_app();
+        app.me = Some("me".into());
+        let mut pr = base_pr();
+        pr.checks.push(check(
+            "ci",
+            "aaa111",
+            CheckStatus::Completed,
+            Conclusion::Failure,
+        ));
+        app.evaluations.insert(pr.number, evaluate(&pr, "me"));
+        app.prs = vec![pr];
+        assert!(app
+            .evaluation_of(42)
+            .map(|e| e.is_actionable())
+            .unwrap_or(false));
+        let mut closed = base_pr();
+        closed.state = PrState::Merged;
+        let (worker_tx, _worker_rx) = mpsc::unbounded_channel();
+        app.handle_revalidation(
+            RevalMsg {
+                pr_number: closed.number,
+                source: DispatchSource::Manual,
+                result: Ok(closed),
+            },
+            &worker_tx,
+        );
+        assert!(app.prs.is_empty(), "closed PR must leave the dashboard");
+        assert!(
+            !app.evaluations.contains_key(&42),
+            "closed revalidation must drop the evaluation, or the \
+             dashboard badge diverges from the header count (#20)"
+        );
+        assert_eq!(app.needs_attention_count(), 0);
+    }
+
+    #[test]
+    fn refresh_prune_removes_orphaned_evaluations() {
+        let (mut app, _dir) = test_app();
+        app.evaluations.insert(
+            99,
+            Evaluation {
+                reasons: vec![ActionableReason::Conflict],
+                carry_over: false,
+            },
+        );
+        let (worker_tx, _worker_rx) = mpsc::unbounded_channel();
+        app.handle_refresh(Ok(vec![]), &worker_tx);
+        assert!(
+            app.evaluations.is_empty(),
+            "refresh must self-heal evaluations with no matching PR (#20)"
         );
     }
 

@@ -374,15 +374,7 @@ fn header(app: &App, compact: bool) -> Paragraph<'_> {
         .map(|r| r.repo.full())
         .unwrap_or_else(|| "-".into());
     let me = app.me.as_deref().unwrap_or("me");
-    let needs = app
-        .prs
-        .iter()
-        .filter(|p| {
-            app.evaluation_of(p.number)
-                .map(|e| e.is_actionable())
-                .unwrap_or(false)
-        })
-        .count();
+    let needs = app.needs_attention_count();
     let refresh = if app.refresh_in_flight && app.last_refresh.is_none() {
         FETCHING_LABEL.to_string()
     } else if app.stale {
@@ -467,11 +459,7 @@ fn header(app: &App, compact: bool) -> Paragraph<'_> {
 
 fn tab_bar(app: &App) -> Paragraph<'_> {
     let tabs = [Tab::Dashboard, Tab::InProgress, Tab::Logs, Tab::Settings];
-    let needs = app
-        .evaluations
-        .values()
-        .filter(|e| e.is_actionable())
-        .count();
+    let needs = app.needs_attention_count();
     let log_problems = app
         .logs
         .iter()
@@ -984,19 +972,29 @@ pub fn pr_status_label(app: &App, pr: &PullRequestSnapshot) -> String {
         match t.phase {
             Phase::WaitingReReview => return "Waiting ReReview".into(),
             Phase::WaitingMerge => return "Waiting Merge".into(),
-            Phase::Exhausted
-                if app
-                    .evaluation_of(pr.number)
-                    .map(|e| e.is_actionable())
-                    .unwrap_or(false) =>
-            {
-                return "Needs Attention (budget exhausted)".into();
-            }
             _ => {}
         }
     }
     let ev = app.evaluation_of(pr.number);
     if ev.map(|e| e.is_actionable()).unwrap_or(false) {
+        // Display-only mirror of decide()'s hard-gate order (details
+        // unavailable, then head not writable, then auto budget):
+        // the label says why dispatch is unavailable, while decide()
+        // remains the only dispatch gate. Details ranks first
+        // because a failed detail fetch also leaves head writability
+        // unknown.
+        if !pr.details_ok {
+            return "Needs Attention (details unavailable)".into();
+        }
+        if !pr.head_can_push || pr.head_owner.is_none() || pr.head_repo.is_none() {
+            return "Needs Attention (head not writable)".into();
+        }
+        if tracker
+            .map(|t| t.phase == Phase::Exhausted)
+            .unwrap_or(false)
+        {
+            return "Needs Attention (budget exhausted)".into();
+        }
         return "Needs Attention".into();
     }
     if pr.has_pending_current_checks() {
@@ -3183,6 +3181,195 @@ mod tests {
             !frame.contains("budget exhausted"),
             "stale exhausted label/reason must be gone:\n{frame}"
         );
+    }
+
+    #[test]
+    fn needs_attention_label_names_hard_dispatch_gates() {
+        // #20 finding 2: the label mirrors decide()'s hard-gate order
+        // (details unavailable, then head not writable, then — auto
+        // only — budget exhausted) so a PR that cannot dispatch says
+        // why, instead of a bare "Needs Attention" that looks like a
+        // broken `r`. Display-only: decide() still gates dispatch.
+        fn gated_app(mutate: fn(&mut PullRequestSnapshot), exhausted: bool) -> App {
+            let mut app = App::new(PathBuf::from("."));
+            let mut pr = actionable_pr();
+            mutate(&mut pr);
+            app.evaluations.insert(42, evaluate(&pr, "me"));
+            app.prs = vec![pr];
+            if exhausted {
+                let mut tracker = crate::tracking::engine::TrackerState::new(42);
+                tracker.auto_rounds_used = 3;
+                tracker.phase = crate::tracking::engine::Phase::Exhausted;
+                app.trackers.insert(42, tracker);
+            }
+            app
+        }
+        let label = |app: &App| {
+            let pr = app.prs[0].clone();
+            pr_status_label(app, &pr)
+        };
+        for (name, mutate, exhausted, want) in [
+            (
+                "details unavailable",
+                (|p: &mut PullRequestSnapshot| p.details_ok = false) as fn(&mut _),
+                false,
+                "Needs Attention (details unavailable)",
+            ),
+            (
+                "head not pushable",
+                (|p: &mut PullRequestSnapshot| p.head_can_push = false) as fn(&mut _),
+                false,
+                "Needs Attention (head not writable)",
+            ),
+            (
+                "head owner missing",
+                (|p: &mut PullRequestSnapshot| p.head_owner = None) as fn(&mut _),
+                false,
+                "Needs Attention (head not writable)",
+            ),
+            (
+                "head repo missing",
+                (|p: &mut PullRequestSnapshot| p.head_repo = None) as fn(&mut _),
+                false,
+                "Needs Attention (head not writable)",
+            ),
+            (
+                "details beats unwritable (decide() order)",
+                (|p: &mut PullRequestSnapshot| {
+                    p.details_ok = false;
+                    p.head_can_push = false;
+                }) as fn(&mut _),
+                false,
+                "Needs Attention (details unavailable)",
+            ),
+            (
+                "details beats budget exhausted",
+                (|p: &mut PullRequestSnapshot| p.details_ok = false) as fn(&mut _),
+                true,
+                "Needs Attention (details unavailable)",
+            ),
+            (
+                "unwritable beats budget exhausted",
+                (|p: &mut PullRequestSnapshot| p.head_can_push = false) as fn(&mut _),
+                true,
+                "Needs Attention (head not writable)",
+            ),
+            (
+                "exhausted alone keeps budget label",
+                (|_p: &mut PullRequestSnapshot| {}) as fn(&mut _),
+                true,
+                "Needs Attention (budget exhausted)",
+            ),
+            (
+                "plain actionable unchanged",
+                (|_p: &mut PullRequestSnapshot| {}) as fn(&mut _),
+                false,
+                "Needs Attention",
+            ),
+        ] {
+            let app = gated_app(mutate, exhausted);
+            assert_eq!(label(&app), want, "{name}");
+            // Still matches the red-bold `Needs Attention` styling and
+            // the narrow-width short form, so rows never lose status.
+            let pr = app.prs[0].clone();
+            for (width, text) in [(80usize, "Attention"), (150, want)] {
+                let line = pr_row(&app, &pr, width);
+                let span = line
+                    .spans
+                    .iter()
+                    .find(|s| &*s.content == text)
+                    .unwrap_or_else(|| panic!("{name} status span {text:?} missing"));
+                assert_eq!(span.style.fg, Some(Color::Red), "{name} at {width}");
+                assert!(
+                    span.style.add_modifier.contains(Modifier::BOLD),
+                    "{name} at {width} must be bold: {span:?}"
+                );
+            }
+        }
+        // Tiny sizes still render with the status segment present.
+        let app = gated_app(|p| p.details_ok = false, false);
+        for (w, h) in [(40u16, 10u16), (24, 8)] {
+            let frame = rendered_frame(&app, w, h);
+            assert_eq!(
+                frame.lines().count(),
+                h as usize,
+                "tiny {w}x{h} must render"
+            );
+            // At 24 cols the status short form truncates to "Atte…";
+            // the row (number segment) must still render.
+            assert!(
+                frame.contains("#42"),
+                "tiny {w}x{h} must keep the PR row:\n{frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn dashboard_badge_and_header_agree_on_orphaned_evaluation() {
+        // #20 finding 1: an evaluation with no matching PR (orphaned
+        // by a closed revalidation before the fix) must not inflate
+        // the tab badge past the header count.
+        let mut app = App::new(PathBuf::from("."));
+        app.evaluations.insert(
+            99,
+            Evaluation {
+                reasons: vec![ActionableReason::Conflict],
+                carry_over: false,
+            },
+        );
+        let frame = rendered_frame(&app, 80, 24);
+        assert!(
+            frame.contains("0 need attention"),
+            "header must count over prs only:\n{frame}"
+        );
+        assert!(
+            !rendered_row(&app, 80, 3).contains("!1"),
+            "badge must not count an orphaned evaluation"
+        );
+        // Positive control: a listed actionable PR counts in both.
+        let pr = actionable_pr();
+        app.evaluations.insert(42, evaluate(&pr, "me"));
+        app.prs = vec![pr];
+        let frame = rendered_frame(&app, 80, 24);
+        assert!(frame.contains("1 need attention"), "{frame}");
+        assert!(rendered_row(&app, 80, 3).contains("!1"));
+    }
+
+    #[test]
+    fn action_required_label_yields_to_pending_and_settling() {
+        // #20 finding 3 (decided in #18): ACTION_REQUIRED alone is
+        // "Waiting CI action", but the pending-first and
+        // settling-first precedences (mirroring decide()) still win.
+        use crate::domain::test_support::*;
+        let app = app_with_current_checks(vec![
+            check(
+                "gate",
+                "aaa111bbb222",
+                CheckStatus::Completed,
+                Conclusion::ActionRequired,
+            ),
+            check(
+                "run",
+                "aaa111bbb222",
+                CheckStatus::Waiting,
+                Conclusion::Unknown,
+            ),
+        ]);
+        let pr = app.prs[0].clone();
+        assert_eq!(pr_status_label(&app, &pr), "Waiting CI");
+
+        let mut app = app_with_current_checks(vec![check(
+            "gate",
+            "aaa111bbb222",
+            CheckStatus::Completed,
+            Conclusion::ActionRequired,
+        )]);
+        let mut tracker = crate::tracking::engine::TrackerState::new(42);
+        tracker.phase = crate::tracking::engine::Phase::Settling;
+        tracker.settling_started_at = Some(app.now());
+        app.trackers.insert(42, tracker);
+        let pr = app.prs[0].clone();
+        assert_eq!(pr_status_label(&app, &pr), "Settling");
     }
 
     #[test]
