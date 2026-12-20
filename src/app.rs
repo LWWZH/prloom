@@ -161,6 +161,7 @@ fn is_action_key(code: KeyCode) -> bool {
     matches!(
         code,
         KeyCode::Char('r')
+            | KeyCode::Char('R')
             | KeyCode::Char('A')
             | KeyCode::Char('a')
             | KeyCode::Char('f')
@@ -1767,6 +1768,112 @@ impl App {
         }
     }
 
+    /// Reset the selected PR's round budget + same-signature suppression
+    /// for the current episode (#15). Authorizes nothing by itself: the
+    /// refresh kick below re-runs every PR through `decide(Auto)`, and any
+    /// queued entry is re-gated in `handle_revalidation`, so stale,
+    /// settling, unwritable or AUTO-OFF dispatch still cannot happen.
+    /// Unlike `manual_resolve` this never creates a tracker and is not
+    /// gated on freshness/client — it only edits local counters.
+    fn reset_selected_rounds(
+        &mut self,
+        reval_tx: &mpsc::UnboundedSender<RevalMsg>,
+        refresh_tx: &mpsc::UnboundedSender<RefreshMsg>,
+    ) {
+        // Clone out of `prs` first (same borrow pattern as
+        // `open_selected_pr`): the feedback paths mutate `self`.
+        let Some(pr) = self.selected_pr().cloned() else {
+            self.log_warn(None, "round reset refused: no PR selected");
+            self.set_status("⚠ No PR selected — nothing to reset");
+            return;
+        };
+        let number = pr.number;
+        if !pr.is_open()
+            || matches!(
+                self.trackers.get(&number).map(|t| t.phase),
+                Some(Phase::Merged | Phase::Closed)
+            )
+        {
+            self.log_warn(
+                Some(number),
+                format!("round reset refused for PR #{number}: PR is merged/closed"),
+            );
+            self.set_status(format!(
+                "⚠ PR #{number} is merged/closed — nothing to reset"
+            ));
+            return;
+        }
+        let Some(existing) = self.trackers.get(&number) else {
+            self.log_warn(
+                Some(number),
+                format!(
+                    "round reset refused for PR #{number}: no tracker (nothing dispatched yet)"
+                ),
+            );
+            self.set_status(format!(
+                "⚠ PR #{number} has no tracker yet — nothing to reset"
+            ));
+            return;
+        };
+        // Copy the guard fields out so the mutable borrow below is the
+        // one place that decides whether a reset happens.
+        let episode_ended = existing.episode_ended;
+        let phase = existing.phase;
+        if episode_ended || phase == Phase::WaitingMerge {
+            self.log_warn(
+                Some(number),
+                format!(
+                    "round reset refused for PR #{number}: episode already ended (Waiting Merge)"
+                ),
+            );
+            self.set_status(format!(
+                "⚠ PR #{number} is Waiting Merge (episode ended) — nothing to reset"
+            ));
+            return;
+        }
+        if self.has_active_worker(number) {
+            self.log_warn(
+                Some(number),
+                format!(
+                    "round reset refused for PR #{number}: worker running/queued — retry after its outcome"
+                ),
+            );
+            self.set_status(format!(
+                "⚠ PR #{number} has a running/queued worker — reset after its outcome"
+            ));
+            return;
+        }
+        // Existence was guarded above and nothing can remove the tracker
+        // in between (synchronous, single-threaded), but never fall
+        // through to the success path without an actual reset. No
+        // tracker is created here.
+        let Some(tracker) = self.trackers.get_mut(&number) else {
+            self.log_warn(
+                Some(number),
+                format!("round reset refused for PR #{number}: tracker vanished"),
+            );
+            self.set_status(format!(
+                "⚠ PR #{number} has no tracker yet — nothing to reset"
+            ));
+            return;
+        };
+        tracker.reset_rounds();
+        let limit = self.settings.auto_round_limit;
+        self.save_state();
+        self.log_info(
+            Some(number),
+            format!("round budget reset for PR #{number}: auto rounds 0/{limit}, manual extra 0"),
+        );
+        self.set_status(format!(
+            "Round budget reset for PR #{number} — auto rounds 0/{limit}"
+        ));
+        // Same kick as AUTO toggled ON: refresh re-decides every PR
+        // through the single gate (an exhausted PR is not queued, so
+        // `spawn_revalidations` alone would be a no-op until the poll).
+        self.spawn_refresh(refresh_tx);
+        self.spawn_revalidations(reval_tx);
+    }
+
     fn cancel_selected_worker(&mut self) {
         let Some(sel) = self.selection_index() else {
             self.set_status("no running or queued worker to cancel");
@@ -2071,6 +2178,7 @@ impl App {
                 }
                 KeyCode::Char('A')
                 | KeyCode::Char('a')
+                | KeyCode::Char('R')
                 | KeyCode::Char('f')
                 | KeyCode::Char('o') => {
                     self.set_status("unavailable — repository error (r retry · q quit)");
@@ -2281,6 +2389,10 @@ impl App {
                 self.set_status("refreshing…");
             }
             KeyCode::Char('o') => self.open_selected_pr(),
+            // Uppercase `R` resets the selected PR's round budget (#15);
+            // lowercase `r` (manual resolve) is handled globally above.
+            // Dashboard-only for now, matching `o`.
+            KeyCode::Char('R') => self.reset_selected_rounds(reval_tx, refresh_tx),
             KeyCode::Char('/') => {
                 self.search_active = true;
             }
@@ -2964,6 +3076,259 @@ mod tests {
             opened.lock().unwrap().is_empty(),
             "guards must answer `o` without opening anything"
         );
+    }
+
+    fn exhausted_tracker(number: u64) -> TrackerState {
+        let mut t = TrackerState::new(number);
+        t.episode = 2;
+        t.auto_rounds_used = 3;
+        t.manual_extra_rounds = 2;
+        t.suppress_signature = true;
+        t.last_signature = Some("aaa111|ci:x".into());
+        t.last_dispatch_sha = Some("aaa111".into());
+        t.last_stop_reason = Some("auto round budget exhausted (3/3)".into());
+        t.phase = Phase::Exhausted;
+        t
+    }
+
+    #[tokio::test]
+    async fn dashboard_r_resets_selected_pr_only_and_persists() {
+        let (mut app, _dir) = test_app();
+        app.prs = vec![crate::domain::test_support::base_pr()];
+        app.settings.auto_round_limit = 5;
+        app.trackers.insert(42, exhausted_tracker(42));
+        let mut other = TrackerState::new(43);
+        other.auto_rounds_used = 1;
+        other.manual_extra_rounds = 1;
+        other.suppress_signature = true;
+        other.last_signature = Some("bbb222|ci:x".into());
+        app.trackers.insert(43, other);
+        press_key(&mut app, KeyCode::Char('R')).await;
+        let t = &app.trackers[&42];
+        assert_eq!(t.auto_rounds_used, 0);
+        assert_eq!(t.manual_extra_rounds, 0);
+        assert!(!t.suppress_signature);
+        assert_eq!(t.last_signature, None);
+        assert_eq!(t.last_stop_reason, None);
+        assert_eq!(t.phase, Phase::Active);
+        assert_eq!(t.episode, 2, "reset stays within the current episode");
+        assert_eq!(t.last_dispatch_sha.as_deref(), Some("aaa111"));
+        let other = &app.trackers[&43];
+        assert_eq!(other.auto_rounds_used, 1);
+        assert_eq!(other.manual_extra_rounds, 1);
+        assert!(other.suppress_signature);
+        assert_eq!(app.settings.auto_round_limit, 5);
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("Round budget reset for PR #42 — auto rounds 0/5")
+        );
+        let entry = app.logs.back().expect("reset must be logged");
+        assert_eq!(entry.level, LogLevel::Info);
+        assert_eq!(entry.pr, Some(42));
+        assert!(
+            entry.message.contains("round budget reset for PR #42"),
+            "log should name the reset: {}",
+            entry.message
+        );
+        assert!(app.queue.is_empty(), "reset itself must not enqueue");
+        // Persisted: a fresh load from the tempdir storage sees 0 rounds.
+        let loaded = app.storage.load().expect("state must reload");
+        let reloaded = loaded
+            .trackers
+            .iter()
+            .find(|t| t.number == 42)
+            .expect("tracker 42 persisted");
+        assert_eq!(reloaded.auto_rounds_used, 0);
+        assert_eq!(reloaded.manual_extra_rounds, 0);
+        assert!(!reloaded.suppress_signature);
+    }
+
+    #[tokio::test]
+    async fn dashboard_r_kicks_refresh_and_revalidations() {
+        // The reset must re-arm dispatch without waiting for the next
+        // poll: `spawn_refresh` (whose completion re-decides every PR
+        // through `decide(Auto)` and pumps revalidations) plus
+        // `spawn_revalidations` for anything already queued. Both set
+        // their in-flight markers synchronously, so they are observable
+        // right after the key press (same pattern as the manual-`r`
+        // queue test); the spawned fetches run against FakeRunner.
+        let (mut app, _dir) = test_app();
+        app.prs = vec![crate::domain::test_support::base_pr()];
+        app.trackers.insert(42, exhausted_tracker(42));
+        app.queue.push(QueuedDispatch {
+            pr_number: 43,
+            source: DispatchSource::Auto,
+            enqueued_at: Utc::now(),
+            categories: "ci".into(),
+        });
+        app.client = Some(Arc::new(GithubClient::new(
+            Arc::new(crate::command::fake::FakeRunner::new()),
+            RepositoryId::new("github.com", "me", "repo"),
+        )));
+        press_key(&mut app, KeyCode::Char('R')).await;
+        assert_eq!(app.trackers[&42].auto_rounds_used, 0);
+        assert!(
+            app.refresh_in_flight,
+            "reset must kick spawn_refresh so the next Auto decision \
+             happens without waiting for the poll"
+        );
+        assert_eq!(
+            app.revalidating, 1,
+            "reset must kick spawn_revalidations for queued entries"
+        );
+        assert!(app.queue.is_empty(), "queued entry moved to revalidation");
+    }
+
+    #[tokio::test]
+    async fn dashboard_r_guards_warn_without_changing_state() {
+        // No PR selected.
+        let (mut app, _dir) = test_app();
+        press_key(&mut app, KeyCode::Char('R')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("⚠ No PR selected — nothing to reset")
+        );
+        assert_eq!(app.logs.back().expect("guard logged").level, LogLevel::Warn);
+
+        // PR selected but no tracker yet: warn, and create nothing.
+        let (mut app, _dir) = test_app();
+        app.prs = vec![crate::domain::test_support::base_pr()];
+        press_key(&mut app, KeyCode::Char('R')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("⚠ PR #42 has no tracker yet — nothing to reset")
+        );
+        assert!(!app.trackers.contains_key(&42));
+
+        // Waiting Merge: episode already ended, nothing to reset.
+        let (mut app, _dir) = test_app();
+        app.prs = vec![crate::domain::test_support::base_pr()];
+        let mut ended = exhausted_tracker(42);
+        ended.phase = Phase::WaitingMerge;
+        ended.episode_ended = true;
+        app.trackers.insert(42, ended);
+        press_key(&mut app, KeyCode::Char('R')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("⚠ PR #42 is Waiting Merge (episode ended) — nothing to reset")
+        );
+        assert_eq!(app.trackers[&42].auto_rounds_used, 3);
+        assert_eq!(app.trackers[&42].phase, Phase::WaitingMerge);
+
+        // Merged snapshot.
+        let (mut app, _dir) = test_app();
+        let mut merged_pr = crate::domain::test_support::base_pr();
+        merged_pr.state = PrState::Merged;
+        app.prs = vec![merged_pr];
+        app.trackers.insert(42, exhausted_tracker(42));
+        press_key(&mut app, KeyCode::Char('R')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("⚠ PR #42 is merged/closed — nothing to reset")
+        );
+        assert_eq!(app.trackers[&42].auto_rounds_used, 3);
+
+        // Running worker for this PR: same refusal.
+        let (mut app, _dir) = test_app();
+        app.prs = vec![crate::domain::test_support::base_pr()];
+        app.trackers.insert(42, exhausted_tracker(42));
+        app.workers.push(WorkerInfo {
+            id: "w1-pr42".into(),
+            pr_number: 42,
+            source: DispatchSource::Auto,
+            reasons: vec!["ci".into()],
+            dispatch_reasons: vec![],
+            dispatch_sha: "aaa111".into(),
+            started_at: Utc::now(),
+            status: WorkerStatus::Running,
+            worktree_path: PathBuf::from("/data/pr42"),
+            log_path: PathBuf::from("/data/worker-1.log"),
+            tail: Arc::new(std::sync::Mutex::new(vec![])),
+            cancel: Arc::new(AtomicBool::new(false)),
+            round_label: "r1".into(),
+            backend: WorkerBackend::OpenCode,
+            pid: None,
+        });
+        press_key(&mut app, KeyCode::Char('R')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("⚠ PR #42 has a running/queued worker — reset after its outcome")
+        );
+        assert_eq!(app.trackers[&42].auto_rounds_used, 3);
+
+        // Queued worker for this PR: never reset counters mid-round.
+        let (mut app, _dir) = test_app();
+        app.prs = vec![crate::domain::test_support::base_pr()];
+        app.trackers.insert(42, exhausted_tracker(42));
+        app.queue.push(QueuedDispatch {
+            pr_number: 42,
+            source: DispatchSource::Auto,
+            enqueued_at: Utc::now(),
+            categories: "ci".into(),
+        });
+        press_key(&mut app, KeyCode::Char('R')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("⚠ PR #42 has a running/queued worker — reset after its outcome")
+        );
+        assert_eq!(app.trackers[&42].auto_rounds_used, 3);
+        assert_eq!(app.queue.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn r_key_in_guarded_states_sets_status_without_resetting() {
+        assert!(is_action_key(KeyCode::Char('R')));
+        let (mut app, _dir) = test_app();
+        app.prs = vec![crate::domain::test_support::base_pr()];
+        app.trackers.insert(42, exhausted_tracker(42));
+
+        app.init_in_flight = true;
+        press_key(&mut app, KeyCode::Char('R')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("not ready — still preparing… (q to quit)")
+        );
+
+        app.init_in_flight = false;
+        app.help = true;
+        press_key(&mut app, KeyCode::Char('R')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("help open — press ? to close, then retry")
+        );
+
+        app.help = false;
+        app.shutting_down = true;
+        press_key(&mut app, KeyCode::Char('R')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("shutting down — actions unavailable (q again to force)")
+        );
+
+        app.shutting_down = false;
+        app.fatal_error = Some("no repo".into());
+        press_key(&mut app, KeyCode::Char('R')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("unavailable — repository error (r retry · q quit)"),
+            "fatal-error `R` must explain unavailability, not retry discovery"
+        );
+        assert_eq!(app.trackers[&42].auto_rounds_used, 3);
+        assert_eq!(app.trackers[&42].phase, Phase::Exhausted);
+    }
+
+    #[tokio::test]
+    async fn r_key_on_non_dashboard_tab_does_not_reset() {
+        let (mut app, _dir) = test_app();
+        app.prs = vec![crate::domain::test_support::base_pr()];
+        app.trackers.insert(42, exhausted_tracker(42));
+        app.tab = Tab::Logs;
+        press_key(&mut app, KeyCode::Char('R')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("key `R` has no action here — press ? for help")
+        );
+        assert_eq!(app.trackers[&42].auto_rounds_used, 3);
     }
 
     #[tokio::test]
