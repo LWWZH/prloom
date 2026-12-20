@@ -39,6 +39,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Dashboard filter chips are now single-select triage views, in order:
+  All PRs, Needs Attention, Changes Requested (`h`), CI Failed,
+  Conflicted (`c`), Waiting, Ready for Review (`v`), and Ready to Merge
+  (`m`); `Space` or re-selecting the active chip returns to All PRs.
+  The old Pending Review, Mergeable, Draft, and In Progress chips are
+  gone: Ready for Review excludes drafts and actionable PRs, and Ready
+  to Merge requires passing current checks and no pending review
+  decision, carry-over, or settlement. Dashboard keys `p`/`d`/`g` no
+  longer filter (Logs `p` is unchanged). Filtering stays display-only
+  and never affects dispatch.
 - Per-repository data root drops the redundant `github.com` host segment
   (`%LOCALAPPDATA%\Prloom\<owner>\<repo>\`; GitHub Enterprise hosts keep
   `<host>` so roots never collide), and worker worktree leaves no longer

@@ -12,36 +12,36 @@ use crate::worker::manager::{QueuedDispatch, WorkerInfo, WorkerStatus};
 use chrono::{DateTime, Utc};
 use crossterm::event::{Event as CrosstermEvent, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{backend::CrosstermBackend, Terminal};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Filter {
+    AllPRs,
     NeedsAttention,
+    ChangesRequested,
     CiFailed,
-    Conflict,
-    PendingReview,
+    Conflicted,
     Waiting,
-    Mergeable,
-    Draft,
-    InProgress,
+    ReadyForReview,
+    ReadyToMerge,
 }
 
 impl Filter {
     pub fn label(&self) -> &'static str {
         match self {
+            Filter::AllPRs => "All PRs",
             Filter::NeedsAttention => "Needs Attention",
+            Filter::ChangesRequested => "Changes Requested",
             Filter::CiFailed => "CI Failed",
-            Filter::Conflict => "Conflict",
-            Filter::PendingReview => "Pending Review",
+            Filter::Conflicted => "Conflicted",
             Filter::Waiting => "Waiting",
-            Filter::Mergeable => "Mergeable",
-            Filter::Draft => "Draft",
-            Filter::InProgress => "In Progress",
+            Filter::ReadyForReview => "Ready for Review",
+            Filter::ReadyToMerge => "Ready to Merge",
         }
     }
 }
@@ -339,7 +339,7 @@ pub struct App {
     /// `status_message = …` assignments be stamped on first sight.
     status_stamped_for: Option<String>,
     pub selected: usize,
-    pub filters: BTreeSet<Filter>,
+    pub active_filter: Filter,
     pub search: String,
     pub search_active: bool,
     pub detail_expanded: bool,
@@ -438,7 +438,7 @@ impl App {
             status_set_at: None,
             status_stamped_for: None,
             selected: 0,
-            filters: BTreeSet::new(),
+            active_filter: Filter::AllPRs,
             search: String::new(),
             search_active: false,
             detail_expanded: false,
@@ -622,8 +622,11 @@ impl App {
     pub fn filter_matches(&self, f: Filter, pr: &PullRequestSnapshot) -> bool {
         let ev = self.evaluation_of(pr.number);
         let tracker = self.trackers.get(&pr.number);
+        let actionable = ev.as_ref().map(|e| e.is_actionable()).unwrap_or(false);
         match f {
-            Filter::NeedsAttention => ev.map(|e| e.is_actionable()).unwrap_or(false),
+            Filter::AllPRs => true,
+            Filter::NeedsAttention => actionable,
+            Filter::ChangesRequested => pr.has_current_request_changes(),
             Filter::CiFailed => ev
                 .map(|e| {
                     e.reasons
@@ -631,20 +634,13 @@ impl App {
                         .any(|r| matches!(r, ActionableReason::CiFailure { .. }))
                 })
                 .unwrap_or(false),
-            Filter::Conflict => ev
+            Filter::Conflicted => ev
                 .map(|e| {
                     e.reasons
                         .iter()
                         .any(|r| matches!(r, ActionableReason::Conflict))
                 })
                 .unwrap_or(false),
-            Filter::PendingReview => {
-                ev.map(|e| e.carry_over).unwrap_or(false)
-                    || tracker
-                        .map(|t| t.phase == Phase::WaitingReReview)
-                        .unwrap_or(false)
-                    || pr.review_decision == ReviewDecision::ReviewRequired
-            }
             Filter::Waiting => {
                 pr.has_pending_current_checks()
                     || pr.has_unusual_current_checks()
@@ -654,9 +650,31 @@ impl App {
                         .map(|t| matches!(t.phase, Phase::WaitingMerge | Phase::WaitingReReview))
                         .unwrap_or(false)
             }
-            Filter::Mergeable => pr.mergeable == Mergeable::Mergeable,
-            Filter::Draft => pr.is_draft,
-            Filter::InProgress => self.has_active_worker(pr.number),
+            Filter::ReadyForReview => {
+                !pr.is_draft
+                    && !actionable
+                    && (pr.review_decision == ReviewDecision::ReviewRequired
+                        || ev.as_ref().map(|e| e.carry_over).unwrap_or(false)
+                        || tracker
+                            .map(|t| t.phase == Phase::WaitingReReview)
+                            .unwrap_or(false))
+            }
+            // Prloom-visible merge readiness from typed snapshot fields
+            // only: no branch-protection data is fetched, so this is
+            // an approximation (Approved or no decision counts;
+            // ReviewRequired is excluded to stay disjoint from
+            // Ready for Review). `WaitingMerge` phase is allowed.
+            Filter::ReadyToMerge => {
+                !pr.is_draft
+                    && pr.details_ok
+                    && pr.mergeable == Mergeable::Mergeable
+                    && pr.all_current_checks_passing()
+                    && !actionable
+                    && pr.review_decision != ReviewDecision::ReviewRequired
+                    && pr.review_decision != ReviewDecision::ChangesRequested
+                    && !ev.as_ref().map(|e| e.carry_over).unwrap_or(false)
+                    && !tracker.map(|t| t.is_settling()).unwrap_or(false)
+            }
         }
     }
 
@@ -666,7 +684,7 @@ impl App {
             .prs
             .iter()
             .filter(|pr| {
-                if !self.filters.iter().all(|f| self.filter_matches(*f, pr)) {
+                if !self.filter_matches(self.active_filter, pr) {
                     return false;
                 }
                 if q.is_empty() {
@@ -2745,26 +2763,27 @@ impl App {
                 self.search_active = true;
             }
             KeyCode::Char(' ') => {
-                self.filters.clear();
+                self.active_filter = Filter::AllPRs;
                 self.selected = 0;
                 self.detail_scroll = 0;
             }
             KeyCode::Char(c) => {
                 let f = match c {
                     'n' => Some(Filter::NeedsAttention),
+                    'h' => Some(Filter::ChangesRequested),
                     'i' => Some(Filter::CiFailed),
-                    'c' => Some(Filter::Conflict),
-                    'p' => Some(Filter::PendingReview),
+                    'c' => Some(Filter::Conflicted),
                     'w' => Some(Filter::Waiting),
-                    'm' => Some(Filter::Mergeable),
-                    'd' => Some(Filter::Draft),
-                    'g' => Some(Filter::InProgress),
+                    'v' => Some(Filter::ReadyForReview),
+                    'm' => Some(Filter::ReadyToMerge),
                     _ => None,
                 };
                 if let Some(f) = f {
-                    if !self.filters.insert(f) {
-                        self.filters.remove(&f);
-                    }
+                    self.active_filter = if self.active_filter == f {
+                        Filter::AllPRs
+                    } else {
+                        f
+                    };
                     self.selected = 0;
                     self.detail_scroll = 0;
                 } else {
@@ -3343,6 +3362,291 @@ mod tests {
         app.evaluations.insert(gated.number, evaluate(&gated, "me"));
         assert!(app.filter_matches(Filter::Waiting, &gated));
         assert!(!app.filter_matches(Filter::NeedsAttention, &gated));
+    }
+
+    #[test]
+    fn changes_requested_filter_is_current_head_only() {
+        use crate::domain::test_support::*;
+        let (app, _dir) = test_app();
+        // Current-head CHANGES_REQUESTED matches.
+        let mut current = base_pr();
+        current.review_decision = ReviewDecision::ChangesRequested;
+        current
+            .reviews
+            .push(review("rev", "CHANGES_REQUESTED", "aaa111"));
+        assert!(app.filter_matches(Filter::ChangesRequested, &current));
+        // Old-SHA request-changes is carry-over, not current.
+        let mut old = base_pr();
+        old.review_decision = ReviewDecision::ChangesRequested;
+        old.reviews
+            .push(review("rev", "CHANGES_REQUESTED", "old999"));
+        assert!(!app.filter_matches(Filter::ChangesRequested, &old));
+        // An unresolved thread alone does not qualify.
+        let mut threaded = base_pr();
+        threaded.threads.push(thread("t1", "other", Some("aaa111")));
+        assert!(!app.filter_matches(Filter::ChangesRequested, &threaded));
+        // ReviewRequired does not qualify.
+        let mut required = base_pr();
+        required.review_decision = ReviewDecision::ReviewRequired;
+        assert!(!app.filter_matches(Filter::ChangesRequested, &required));
+    }
+
+    #[test]
+    fn conflicted_filter_matches_former_conflict_set() {
+        use crate::domain::test_support::*;
+        let (mut app, _dir) = test_app();
+        let mut conflicting = base_pr();
+        conflicting.mergeable = Mergeable::Conflicting;
+        app.evaluations
+            .insert(conflicting.number, evaluate(&conflicting, "me"));
+        assert!(app.filter_matches(Filter::Conflicted, &conflicting));
+        let clean = base_pr();
+        app.evaluations.insert(clean.number, evaluate(&clean, "me"));
+        assert!(!app.filter_matches(Filter::Conflicted, &clean));
+        assert!(app.filter_matches(Filter::AllPRs, &clean));
+    }
+
+    #[test]
+    fn ready_for_review_filter_excludes_drafts_and_actionable() {
+        use crate::domain::test_support::*;
+        fn ready(app: &App, pr: &PullRequestSnapshot) -> bool {
+            app.filter_matches(Filter::ReadyForReview, pr)
+        }
+        let (mut app, _dir) = test_app();
+        let mut check_case = |pr: &PullRequestSnapshot| {
+            app.trackers.remove(&pr.number);
+            app.evaluations.insert(pr.number, evaluate(pr, "me"));
+            ready(&app, pr)
+        };
+        // Non-draft, non-actionable ReviewRequired matches.
+        let mut required = base_pr();
+        required.review_decision = ReviewDecision::ReviewRequired;
+        assert!(check_case(&required));
+        // A draft is not ready for review.
+        let mut draft = base_pr();
+        draft.is_draft = true;
+        draft.review_decision = ReviewDecision::ReviewRequired;
+        assert!(!check_case(&draft));
+        // Carry-over onto a fresh head awaits re-review.
+        let mut carry = base_pr();
+        carry.review_decision = ReviewDecision::ChangesRequested;
+        carry
+            .reviews
+            .push(review("rev", "CHANGES_REQUESTED", "old999"));
+        assert!(check_case(&carry));
+        // Carry-over whose new head then failed CI is actionable, not ready.
+        let mut failed_carry = carry.clone();
+        failed_carry.checks.push(check(
+            "ci",
+            "aaa111",
+            CheckStatus::Completed,
+            Conclusion::Failure,
+        ));
+        assert!(!check_case(&failed_carry));
+        assert!(app.filter_matches(Filter::NeedsAttention, &failed_carry));
+        // WaitingReReview tracker phase matches on its own.
+        let waiting = base_pr();
+        app.evaluations
+            .insert(waiting.number, evaluate(&waiting, "me"));
+        let mut t = TrackerState::new(waiting.number);
+        t.phase = Phase::WaitingReReview;
+        app.trackers.insert(waiting.number, t);
+        assert!(ready(&app, &waiting));
+    }
+
+    #[test]
+    fn ready_to_merge_filter_each_blocker_excludes() {
+        use crate::domain::test_support::*;
+        fn clean_pr() -> PullRequestSnapshot {
+            let mut pr = base_pr();
+            pr.checks.push(check(
+                "ci",
+                "aaa111",
+                CheckStatus::Completed,
+                Conclusion::Success,
+            ));
+            pr
+        }
+        fn blocked(app: &mut App, pr: &PullRequestSnapshot, why: &str) {
+            app.trackers.remove(&pr.number);
+            app.evaluations.insert(pr.number, evaluate(pr, "me"));
+            assert!(
+                !app.filter_matches(Filter::ReadyToMerge, pr),
+                "{why} must exclude from Ready to Merge"
+            );
+        }
+        let (mut app, _dir) = test_app();
+        // Clean, no review decision: matches ("Approved or None" bar).
+        let clean = clean_pr();
+        app.evaluations.insert(clean.number, evaluate(&clean, "me"));
+        assert!(app.filter_matches(Filter::ReadyToMerge, &clean));
+        let mut approved = clean_pr();
+        approved.review_decision = ReviewDecision::Approved;
+        app.evaluations
+            .insert(approved.number, evaluate(&approved, "me"));
+        assert!(app.filter_matches(Filter::ReadyToMerge, &approved));
+        // WaitingMerge is allowed: settled, simply awaiting a human merge.
+        let mut waiting_merge = TrackerState::new(clean.number);
+        waiting_merge.phase = Phase::WaitingMerge;
+        app.trackers.insert(clean.number, waiting_merge);
+        assert!(app.filter_matches(Filter::ReadyToMerge, &clean));
+        app.trackers.clear();
+
+        for why in [
+            "draft",
+            "conflicting",
+            "unknown mergeable",
+            "pending check",
+            "failing check",
+            "unusual-terminal check",
+            "unresolved thread",
+            "current-head changes-requested",
+            "old-SHA carry-over",
+            "ReviewRequired",
+            "details unavailable",
+        ] {
+            let mut pr = clean_pr();
+            match why {
+                "draft" => pr.is_draft = true,
+                "conflicting" => pr.mergeable = Mergeable::Conflicting,
+                "unknown mergeable" => pr.mergeable = Mergeable::Unknown,
+                "pending check" => {
+                    pr.checks = vec![check(
+                        "ci",
+                        "aaa111",
+                        CheckStatus::InProgress,
+                        Conclusion::Unknown,
+                    )]
+                }
+                "failing check" => {
+                    pr.checks = vec![check(
+                        "ci",
+                        "aaa111",
+                        CheckStatus::Completed,
+                        Conclusion::Failure,
+                    )]
+                }
+                "unusual-terminal check" => {
+                    pr.checks = vec![check(
+                        "ci",
+                        "aaa111",
+                        CheckStatus::Completed,
+                        Conclusion::Cancelled,
+                    )]
+                }
+                "unresolved thread" => pr.threads.push(thread("t1", "other", Some("aaa111"))),
+                "current-head changes-requested" => {
+                    pr.review_decision = ReviewDecision::ChangesRequested;
+                    pr.reviews
+                        .push(review("rev", "CHANGES_REQUESTED", "aaa111"));
+                }
+                "old-SHA carry-over" => {
+                    pr.review_decision = ReviewDecision::ChangesRequested;
+                    pr.reviews
+                        .push(review("rev", "CHANGES_REQUESTED", "old999"));
+                }
+                "ReviewRequired" => pr.review_decision = ReviewDecision::ReviewRequired,
+                "details unavailable" => pr.details_ok = false,
+                _ => unreachable!(),
+            }
+            blocked(&mut app, &pr, why);
+        }
+        // Settling tracker excludes.
+        let settling = clean_pr();
+        app.evaluations
+            .insert(settling.number, evaluate(&settling, "me"));
+        let mut t = TrackerState::new(settling.number);
+        t.phase = Phase::Settling;
+        app.trackers.insert(settling.number, t);
+        assert!(!app.filter_matches(Filter::ReadyToMerge, &settling));
+    }
+
+    #[tokio::test]
+    async fn dashboard_filter_keys_single_select_and_removed_keys_fall_through() {
+        let (mut app, _dir) = test_app();
+        for (key, expected) in [
+            ('n', Filter::NeedsAttention),
+            ('h', Filter::ChangesRequested),
+            ('i', Filter::CiFailed),
+            ('c', Filter::Conflicted),
+            ('w', Filter::Waiting),
+            ('v', Filter::ReadyForReview),
+            ('m', Filter::ReadyToMerge),
+        ] {
+            app.selected = 5;
+            app.detail_scroll = 7;
+            press_key(&mut app, KeyCode::Char(key)).await;
+            assert_eq!(app.active_filter, expected, "key `{key}` selects its chip");
+            assert_eq!(app.selected, 0, "key `{key}` resets selection");
+            assert_eq!(app.detail_scroll, 0, "key `{key}` resets detail scroll");
+            // Re-selecting the active chip returns to All PRs.
+            app.selected = 5;
+            app.detail_scroll = 7;
+            press_key(&mut app, KeyCode::Char(key)).await;
+            assert_eq!(
+                app.active_filter,
+                Filter::AllPRs,
+                "re-press `{key}` -> All PRs"
+            );
+            assert_eq!(app.selected, 0);
+            assert_eq!(app.detail_scroll, 0);
+        }
+        // Space returns to All PRs from any chip.
+        press_key(&mut app, KeyCode::Char('n')).await;
+        assert_eq!(app.active_filter, Filter::NeedsAttention);
+        press_key(&mut app, KeyCode::Char(' ')).await;
+        assert_eq!(app.active_filter, Filter::AllPRs);
+        // Removed Dashboard keys p/d/g: no-action status, filter unchanged.
+        press_key(&mut app, KeyCode::Char('i')).await;
+        for removed in ['p', 'd', 'g'] {
+            press_key(&mut app, KeyCode::Char(removed)).await;
+            assert_eq!(
+                app.active_filter,
+                Filter::CiFailed,
+                "`{removed}` must not filter"
+            );
+            let expected_status =
+                format!("key `{removed}` has no action on Dashboard — press ? for help");
+            assert_eq!(
+                app.status_message.as_deref(),
+                Some(expected_status.as_str())
+            );
+        }
+        // Logs-tab `p` is a different handler and is unchanged.
+        use crate::domain::test_support::base_pr;
+        let pr = base_pr();
+        app.evaluations.insert(pr.number, evaluate(&pr, "me"));
+        app.prs = vec![pr];
+        app.active_filter = Filter::AllPRs;
+        app.tab = Tab::Logs;
+        press_key(&mut app, KeyCode::Char('p')).await;
+        assert_eq!(app.log_filter_pr, Some(42));
+    }
+
+    #[tokio::test]
+    async fn search_composes_with_filter_and_letters_are_text_in_search() {
+        use crate::domain::test_support::base_pr;
+        let (mut app, _dir) = test_app();
+        let mut a = base_pr();
+        a.title = "Fix the thing".into();
+        let mut b = base_pr();
+        b.number = 43;
+        b.title = "Other work".into();
+        b.head_ref = "other-branch".into();
+        for pr in [&a, &b] {
+            app.evaluations.insert(pr.number, evaluate(pr, "me"));
+        }
+        app.prs = vec![a, b];
+        app.active_filter = Filter::ReadyToMerge;
+        app.search = "fix".into();
+        let shown: Vec<u64> = app.filtered_prs().iter().map(|p| p.number).collect();
+        assert_eq!(shown, vec![42], "search narrows within the active filter");
+        // In search mode letters are query text, not filter keys.
+        press_key(&mut app, KeyCode::Char('/')).await;
+        assert!(app.search_active);
+        press_key(&mut app, KeyCode::Char('n')).await;
+        assert_eq!(app.search, "fixn");
+        assert_eq!(app.active_filter, Filter::ReadyToMerge);
     }
 
     #[tokio::test]

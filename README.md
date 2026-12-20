@@ -217,7 +217,7 @@ Four tabs — press `1`–`4`, or `Tab` / `Shift+Tab` to cycle:
 
 | Tab | Purpose |
 |---|---|
-| **Dashboard** (`1`) | Your open PRs, actionable ones first. Filter chips with counts (click-free toggles below), `/` search over number/title/head/base branch, `↑↓`/`j`/`k` select, `PgUp`/`PgDn` page, `Home`/`End` first/last, `Enter` expands/collapses Details (paging then scrolls the details pane instead of the selection), `f`/`F5` refresh, `o` open the PR in a browser (the expanded Details pane shows an `[ Open PR #N in browser (o) ]` button; success/failure is confirmed in the status bar, with failures also logged), `u` updates the selected PR with its base branch without leaving the TUI (the expanded Details pane shows an `[ Update with <base> (u) ]` button; GitHub merges the latest base HEAD into the head branch server-side with the current head SHA as protection against races, then Prloom refreshes — the update itself dispatches no worker and counts no round), `R` resets the selected PR's round budget and same-signature suppression for the current episode (the expanded Details pane shows a `[ Reset rounds (R) ]` button; the reset itself dispatches nothing) |
+| **Dashboard** (`1`) | Your open PRs, actionable ones first. Filter chips with counts (click-free single-select below), `/` search over number/title/head/base branch, `↑↓`/`j`/`k` select, `PgUp`/`PgDn` page, `Home`/`End` first/last, `Enter` expands/collapses Details (paging then scrolls the details pane instead of the selection), `f`/`F5` refresh, `o` open the PR in a browser (the expanded Details pane shows an `[ Open PR #N in browser (o) ]` button; success/failure is confirmed in the status bar, with failures also logged), `u` updates the selected PR with its base branch without leaving the TUI (the expanded Details pane shows an `[ Update with <base> (u) ]` button; GitHub merges the latest base HEAD into the head branch server-side with the current head SHA as protection against races, then Prloom refreshes — the update itself dispatches no worker and counts no round), `R` resets the selected PR's round budget and same-signature suppression for the current episode (the expanded Details pane shows a `[ Reset rounds (R) ]` button; the reset itself dispatches nothing) |
 | **In Progress** (`2`) | Running and queued workers with round, source, stage, and duration; the latest worker output (`Enter` toggles compact/full tail); the Worktrees pane listing every Prloom-managed worktree as running / deleting / orphan / registered-but-missing. `↑↓` selects running workers first, then queued PRs; `x` (or `c`) cancels the selected entry |
 | **Logs** (`3`) | Newest-first in-app event log. `↑↓` scrolls (offset 0 = newest; `Home` = newest, `End` = oldest), `p` filters to the selected PR, `a` shows all |
 | **Settings** (`4`) | Adjustable settings (saved immediately) plus read-only repository, dependency, and data-path status |
@@ -234,19 +234,31 @@ Four tabs — press `1`–`4`, or `Tab` / `Shift+Tab` to cycle:
 | `?` / `Esc` | Toggle/close the in-app help (`↑↓`/`PgUp`/`PgDn` scroll it) |
 | `q` / `Ctrl+C` | Quit gracefully: running workers are cancelled (their worker process trees are stopped and outcomes recorded), queued workers are dropped, and Prloom exits once they report back (up to a 30s grace period). Press `q` again to force immediate exit |
 
-Dashboard filter chips are toggled with letter keys and combined; `Space`
-clears all filters:
+Dashboard filter chips are single-select views chosen with letter keys;
+exactly one is active at a time (`All PRs` by default). Selecting a chip
+replaces the previous one, and re-selecting the active chip (or pressing
+`Space`) returns to `All PRs`. Search composes with the active filter.
+The views overlap — a PR can appear in several — and filtering is
+display-only: it never affects dispatch.
 
 | Key | Filter |
 |---|---|
+| `Space` | All PRs |
 | `n` | Needs Attention |
+| `h` | Changes Requested |
 | `i` | CI Failed |
-| `c` | Conflict |
-| `p` | Pending Review |
+| `c` | Conflicted |
 | `w` | Waiting |
-| `m` | Mergeable |
-| `d` | Draft |
-| `g` | In Progress |
+| `v` | Ready for Review |
+| `m` | Ready to Merge |
+
+`Ready for Review` means not a draft, not actionable, and awaiting
+review (`ReviewRequired`, a Request-Changes carry-over, or the
+WaitingReReview phase). `Ready to Merge` means not a draft, details
+complete, mergeable with no conflicts, every current check passing,
+nothing actionable, no `ReviewRequired`/`ChangesRequested` decision or
+carry-over, and not settling — an approximation from the snapshot
+Prloom fetches (it has no branch-protection data).
 
 The status bar under the tab bar confirms every action — including
 auto-resolve transitions, queued or refused resolves (with the gate reason),

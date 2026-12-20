@@ -564,14 +564,14 @@ fn footer(app: &App, compact: bool) -> Paragraph<'_> {
 }
 
 const FILTERS: [Filter; 8] = [
+    Filter::AllPRs,
     Filter::NeedsAttention,
+    Filter::ChangesRequested,
     Filter::CiFailed,
-    Filter::Conflict,
-    Filter::PendingReview,
+    Filter::Conflicted,
     Filter::Waiting,
-    Filter::Mergeable,
-    Filter::Draft,
-    Filter::InProgress,
+    Filter::ReadyForReview,
+    Filter::ReadyToMerge,
 ];
 
 fn filter_label(f: Filter, narrow: bool) -> &'static str {
@@ -579,19 +579,44 @@ fn filter_label(f: Filter, narrow: bool) -> &'static str {
         return f.label();
     }
     match f {
+        Filter::AllPRs => "All",
         Filter::NeedsAttention => "Needs",
+        Filter::ChangesRequested => "Changes",
         Filter::CiFailed => "CI",
-        Filter::Conflict => "Conflict",
-        Filter::PendingReview => "Review",
+        Filter::Conflicted => "Conflict",
         Filter::Waiting => "Wait",
-        Filter::Mergeable => "Merge",
-        Filter::Draft => "Draft",
-        Filter::InProgress => "Prog",
+        Filter::ReadyForReview => "Review",
+        Filter::ReadyToMerge => "Merge",
     }
 }
 
 fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
-    let narrow = area.width < 100;
+    // Chip counts first: narrow (short labels, two rows) is chosen by
+    // whether the wide-label row actually fits this width, not a fixed
+    // cutoff — the wide row needs ~145 cols with 1-digit counts and
+    // more as counts gain digits, so widths below that would otherwise
+    // clip the last chips into an unrendered second line.
+    let counts: Vec<usize> = FILTERS
+        .iter()
+        .map(|f| app.prs.iter().filter(|p| app.filter_matches(*f, p)).count())
+        .collect();
+    let search_w = if app.search_active {
+        text_width(&format!(" /{}▌ ", app.search))
+    } else if !app.search.is_empty() {
+        text_width(&format!(" search:\"{}\" ", app.search))
+    } else {
+        0
+    };
+    let wide_w: usize = FILTERS
+        .iter()
+        .zip(&counts)
+        .map(|(f, c)| {
+            // " [{label}{mark}:{count}] "
+            text_width(f.label()) + 5 + c.to_string().len() + usize::from(app.active_filter == *f)
+        })
+        .sum::<usize>()
+        + search_w;
+    let narrow = wide_w > area.width as usize;
     // Filter chips wrap to a second row when narrow (short labels
     // usually keep it to one row at 80 cols). Details pane height is
     // proportional to the body with a guaranteed list minimum.
@@ -615,24 +640,10 @@ fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
         ])
         .split(area);
 
-    // Filter chips with counts.
+    // Filter chips with counts: single-select, All PRs is first-class.
     let mut spans: Vec<Span> = Vec::new();
-    let all_active = app.filters.is_empty();
-    let all_style = if all_active {
-        Style::default()
-            .fg(Color::Black)
-            .bg(Color::Green)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(Color::Gray)
-    };
-    spans.push(Span::styled(
-        format!(" [All:{}] ", app.prs.len()),
-        all_style,
-    ));
-    for f in FILTERS {
-        let count = app.prs.iter().filter(|p| app.filter_matches(f, p)).count();
-        let active = app.filters.contains(&f);
+    for (f, &count) in FILTERS.iter().zip(&counts) {
+        let active = app.active_filter == *f;
         let style = if active {
             Style::default()
                 .fg(Color::Black)
@@ -645,7 +656,7 @@ fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
         };
         let mark = if active { "*" } else { "" };
         spans.push(Span::styled(
-            format!(" [{}{mark}:{}] ", filter_label(f, narrow), count),
+            format!(" [{}{mark}:{}] ", filter_label(*f, narrow), count),
             style,
         ));
     }
@@ -1941,7 +1952,7 @@ Tabs: 1 Dashboard · 2 In Progress · 3 Logs · 4 Settings (←→ adjust in Set
 
 Dashboard: ↑↓/j/k select · PgUp/Dn page · Home/End first/last · Enter details (PgUp/Dn scrolls expanded Details)
            A toggle auto-resolve (global, persisted, default OFF; lowercase a also works on Dashboard) · f/F5 refresh · o open PR in browser (button in expanded Details) · u update PR with its base branch (button in expanded Details)
-           / search (number/title/branches) · 1..8 filter chips toggle, All clears
+           / search (number/title/branches) · Space/n/h/i/c/w/v/m select filter chip (re-press or Space = All PRs)
 In Progress: ↑↓ select running workers then queued PRs · PgUp/Dn page · x cancel selected (queued: that PR only, no round counted; running: counted, same-signature auto suppressed)
            Enter toggles compact/full worker output (always shows the latest lines).
            The Worktrees pane lists all Prloom worktrees: running / deleting / orphan / missing.
@@ -2427,6 +2438,14 @@ mod tests {
             HELP_TEXT.contains("skipped/neutral count as passing"),
             "HELP_TEXT must document skipped/neutral passing (#18):\n{HELP_TEXT}"
         );
+        assert!(
+            HELP_TEXT.contains("Space/n/h/i/c/w/v/m select filter chip"),
+            "HELP_TEXT must document the single-select filter keys (#21):\n{HELP_TEXT}"
+        );
+        assert!(
+            !HELP_TEXT.contains("1..8"),
+            "HELP_TEXT must not claim numeric filter-chip keys (#21):\n{HELP_TEXT}"
+        );
     }
 
     #[test]
@@ -2461,6 +2480,95 @@ mod tests {
         // Tab badge for the actionable PR.
         let tabs = rendered_row(&app, 80, 3);
         assert!(tabs.contains("!1"), "dashboard badge missing: {tabs:?}");
+    }
+
+    #[test]
+    fn dashboard_filter_chips_eight_in_order_wide_and_narrow() {
+        use crate::domain::test_support::{base_pr, check};
+        let mut app = App::new(PathBuf::from("."));
+        let failing = actionable_pr();
+        let mut clean = base_pr();
+        clean.number = 43;
+        clean.checks.push(check(
+            "ci",
+            "aaa111",
+            CheckStatus::Completed,
+            Conclusion::Success,
+        ));
+        for pr in [&failing, &clean] {
+            app.evaluations.insert(pr.number, evaluate(pr, "me"));
+        }
+        app.prs = vec![failing, clean];
+        // Wide: exactly the eight chips in order, with predicate counts
+        // (All PRs = every PR; Needs/CI see the failing PR only;
+        // Ready to Merge sees the clean PR only).
+        let wide = rendered_frame(&app, 200, 24);
+        let chips = [
+            "[All PRs*:2]",
+            "[Needs Attention:1]",
+            "[Changes Requested:0]",
+            "[CI Failed:1]",
+            "[Conflicted:0]",
+            "[Waiting:0]",
+            "[Ready for Review:0]",
+            "[Ready to Merge:1]",
+        ];
+        let mut last = 0;
+        for chip in chips {
+            let at = wide
+                .find(chip)
+                .unwrap_or_else(|| panic!("wide chip row must contain {chip}:\n{wide}"));
+            assert!(at >= last, "chips must appear in order: {chip}:\n{wide}");
+            last = at;
+        }
+        // Mid widths (120): the wide row (~145 cols) does not fit, so
+        // short labels must be used — all eight chips stay visible
+        // instead of the last two clipping off the 1-row chip area.
+        let mid = rendered_frame(&app, 120, 24);
+        for chip in [
+            "[All*:2]",
+            "[Needs:1]",
+            "[Changes:0]",
+            "[CI:1]",
+            "[Conflict:0]",
+            "[Wait:0]",
+            "[Review:0]",
+            "[Merge:1]",
+        ] {
+            assert!(
+                mid.contains(chip),
+                "120-col chip row must contain {chip}:\n{mid}"
+            );
+        }
+        // Just wide enough (150) the full labels fit on one row again.
+        let just_wide = rendered_frame(&app, 150, 24);
+        assert!(
+            just_wide.contains("[Ready to Merge:1]"),
+            "150-col chip row must show the last wide chip:\n{just_wide}"
+        );
+        // Narrow 80x24: short labels still render (two-row narrow
+        // layout) and the PR row keeps its status/checks columns.
+        let narrow = rendered_frame(&app, 80, 24);
+        for chip in [
+            "[All*:2]",
+            "[Needs:1]",
+            "[Changes:0]",
+            "[CI:1]",
+            "[Merge:1]",
+        ] {
+            assert!(
+                narrow.contains(chip),
+                "narrow chip row must contain {chip}:\n{narrow}"
+            );
+        }
+        assert!(
+            narrow.contains("checks ✗1/2"),
+            "checks column must survive at 80x24:\n{narrow}"
+        );
+        assert!(
+            narrow.contains("Attention"),
+            "status column must survive at 80x24:\n{narrow}"
+        );
     }
 
     fn app_with_current_checks(checks: Vec<Check>) -> App {
