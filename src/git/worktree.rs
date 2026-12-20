@@ -191,14 +191,14 @@ async fn git_common_dir(runner: &dyn CommandRunner, repo_root: &Path) -> PathBuf
 /// is already gone. Returns `None` for the main worktree (its `.git`
 /// is a directory, not a gitfile) and for unknown paths.
 fn admin_dir_for(dest: &Path, common_dir: &Path) -> Option<PathBuf> {
-    if let Ok(contents) = std::fs::read_to_string(dest.join(".git")) {
-        if let Some(target) = contents.trim().strip_prefix("gitdir:") {
-            let target = target.trim();
-            if !target.is_empty() {
-                let admin = resolve_against(dest, Path::new(target));
-                if admin.is_dir() {
-                    return Some(admin);
-                }
+    if let Ok(contents) = std::fs::read_to_string(dest.join(".git"))
+        && let Some(target) = contents.trim().strip_prefix("gitdir:")
+    {
+        let target = target.trim();
+        if !target.is_empty() {
+            let admin = resolve_against(dest, Path::new(target));
+            if admin.is_dir() {
+                return Some(admin);
             }
         }
     }
@@ -294,10 +294,10 @@ fn parse_worktree_list(text: &str) -> Vec<RegisteredWorktree> {
                 path: PathBuf::from(path.trim()),
                 prunable: false,
             });
-        } else if line.starts_with("prunable") {
-            if let Some(last) = out.last_mut() {
-                last.prunable = true;
-            }
+        } else if line.starts_with("prunable")
+            && let Some(last) = out.last_mut()
+        {
+            last.prunable = true;
         }
     }
     out
@@ -557,8 +557,8 @@ pub async fn commit_and_push(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::command::fake::FakeRunner;
     use crate::command::CommandOutput;
+    use crate::command::fake::FakeRunner;
 
     #[tokio::test]
     async fn remote_head_sha_parses_ls_remote() {
@@ -755,8 +755,10 @@ mod tests {
             },
         );
         assert!(remote_head_sha(&r, "u", "b").await.is_err());
-        assert!(commit_and_push(&r, Path::new("."), "u", "b", "msg")
-            .await
-            .is_err());
+        assert!(
+            commit_and_push(&r, Path::new("."), "u", "b", "msg")
+                .await
+                .is_err()
+        );
     }
 }

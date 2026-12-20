@@ -1,21 +1,21 @@
-use crate::command::{kill_process_tree, CommandRunner, TokioCommandRunner};
+use crate::command::{CommandRunner, TokioCommandRunner, kill_process_tree};
 use crate::config::settings::Settings;
 use crate::domain::*;
-use crate::git::repository::{check_dependencies, discover, push_url, DepsStatus, RepoDiscovery};
+use crate::git::repository::{DepsStatus, RepoDiscovery, check_dependencies, discover, push_url};
 use crate::github::client::{FetchProgress, GithubClient};
-use crate::logging::event::{dispatch_log_line, LogEntry, LogLevel};
+use crate::logging::event::{LogEntry, LogLevel, dispatch_log_line};
 use crate::persistence::storage::{PersistedState, StateMigration, Storage, WorkerRecord};
 use crate::tracking::engine::*;
 use crate::ui::{self, Tab};
-use crate::worker::executor::{run_worker, WorkerEvent, WorkerJob};
+use crate::worker::executor::{WorkerEvent, WorkerJob, run_worker};
 use crate::worker::manager::{QueuedDispatch, WorkerInfo, WorkerStatus};
 use chrono::{DateTime, Utc};
 use crossterm::event::{Event as CrosstermEvent, KeyCode, KeyEvent, KeyModifiers};
-use ratatui::{backend::CrosstermBackend, Terminal};
+use ratatui::{Terminal, backend::CrosstermBackend};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -579,12 +579,12 @@ impl App {
         if msg.starts_with('⚠') {
             return;
         }
-        if let Some(at) = self.status_set_at {
-            if now.checked_duration_since(at).unwrap_or_default() >= STATUS_INFO_TTL {
-                self.status_message = None;
-                self.status_set_at = None;
-                self.status_stamped_for = None;
-            }
+        if let Some(at) = self.status_set_at
+            && now.checked_duration_since(at).unwrap_or_default() >= STATUS_INFO_TTL
+        {
+            self.status_message = None;
+            self.status_set_at = None;
+            self.status_stamped_for = None;
         }
     }
 
@@ -981,10 +981,10 @@ impl App {
 
     async fn try_discover(&mut self) {
         // Load global settings first so defaults survive repo failures.
-        if self.repo.is_none() {
-            if let Ok(s) = Storage::global().load() {
-                self.settings = s.settings;
-            }
+        if self.repo.is_none()
+            && let Ok(s) = Storage::global().load()
+        {
+            self.settings = s.settings;
         }
         match discover(self.runner.as_ref(), &self.cwd).await {
             Ok(disc) => {
@@ -1148,7 +1148,9 @@ impl App {
                 }
             }
             Err(e) => {
-                self.fatal_error = Some(format!("{e}\n\nRun Prloom inside a cloned GitHub repository (upstream/origin remote required)."));
+                self.fatal_error = Some(format!(
+                    "{e}\n\nRun Prloom inside a cloned GitHub repository (upstream/origin remote required)."
+                ));
                 self.log_error(None, format!("repository discovery failed: {e}"));
             }
         }
@@ -1182,12 +1184,12 @@ impl App {
     /// NotFound → empty), so dual scanning self-retires.
     fn worktree_scan_roots(&self) -> Vec<PathBuf> {
         let mut roots = vec![self.storage.worktrees_dir()];
-        if let Some(repo) = self.repo.as_ref() {
-            if let Some(legacy) = Storage::legacy_for_repo(&repo.repo) {
-                let legacy_dir = legacy.worktrees_dir();
-                if !roots.contains(&legacy_dir) {
-                    roots.push(legacy_dir);
-                }
+        if let Some(repo) = self.repo.as_ref()
+            && let Some(legacy) = Storage::legacy_for_repo(&repo.repo)
+        {
+            let legacy_dir = legacy.worktrees_dir();
+            if !roots.contains(&legacy_dir) {
+                roots.push(legacy_dir);
             }
         }
         roots
@@ -1934,10 +1936,9 @@ impl App {
             );
             return;
         }
-        let ev = self.evaluation_of(pr.number).unwrap_or_else(|| {
-            let e = evaluate(&pr, self.me.as_deref().unwrap_or(""));
-            e
-        });
+        let ev = self
+            .evaluation_of(pr.number)
+            .unwrap_or_else(|| evaluate(&pr, self.me.as_deref().unwrap_or("")));
         let ctx = DecideCtx {
             me: self.me.clone().unwrap_or_default(),
             fresh: true,
@@ -2805,17 +2806,19 @@ impl App {
         // the dashboard banner while the normal loop below runs. The
         // first PR pull is spawned when the prep outcome arrives.
         let (key_tx, mut key_rx) = mpsc::unbounded_channel::<KeyEvent>();
-        std::thread::spawn(move || loop {
-            match crossterm::event::read() {
-                Ok(CrosstermEvent::Key(key)) => {
-                    if key.kind == crossterm::event::KeyEventKind::Press
-                        && key_tx.send(key).is_err()
-                    {
-                        break;
+        std::thread::spawn(move || {
+            loop {
+                match crossterm::event::read() {
+                    Ok(CrosstermEvent::Key(key)) => {
+                        if key.kind == crossterm::event::KeyEventKind::Press
+                            && key_tx.send(key).is_err()
+                        {
+                            break;
+                        }
                     }
+                    Ok(_) => {}
+                    Err(_) => break,
                 }
-                Ok(_) => {}
-                Err(_) => break,
             }
         });
 
@@ -2924,10 +2927,10 @@ impl App {
                     // registry are recovered (and suppressed) by the
                     // next startup, exactly like a crash.
                     for w in &self.workers {
-                        if w.status.is_running() {
-                            if let Some(pid) = w.pid {
-                                kill_process_tree(pid).await;
-                            }
+                        if w.status.is_running()
+                            && let Some(pid) = w.pid
+                        {
+                            kill_process_tree(pid).await;
                         }
                     }
                     if self.repo.is_some() {
@@ -3055,17 +3058,18 @@ mod tests {
 
         let rows = app.worktree_rows();
         // Running overlay wins even for a worktree with no disk entry yet.
-        assert!(rows
-            .iter()
-            .any(|r| r.path == preparing
-                && matches!(r.kind, WorktreeKind::Running { pr_number: 5, .. })));
-        assert!(rows
-            .iter()
-            .any(|r| r.path == running
-                && matches!(r.kind, WorktreeKind::Running { pr_number: 1, .. })));
-        assert!(rows
-            .iter()
-            .any(|r| r.path == deleting && r.kind == WorktreeKind::Deleting));
+        assert!(
+            rows.iter().any(|r| r.path == preparing
+                && matches!(r.kind, WorktreeKind::Running { pr_number: 5, .. }))
+        );
+        assert!(
+            rows.iter().any(|r| r.path == running
+                && matches!(r.kind, WorktreeKind::Running { pr_number: 1, .. }))
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.path == deleting && r.kind == WorktreeKind::Deleting)
+        );
 
         let cands = app.cleanup_candidates();
         assert_eq!(cands, vec![orphan, missing]);
@@ -3090,12 +3094,14 @@ mod tests {
         let roots = app.worktree_scan_roots();
         assert_eq!(roots.len(), 2);
         assert_eq!(roots[0], app.storage.worktrees_dir());
-        assert!(roots[1].ends_with(
-            Path::new("github.com")
-                .join("me")
-                .join("repo")
-                .join("worktrees")
-        ));
+        assert!(
+            roots[1].ends_with(
+                Path::new("github.com")
+                    .join("me")
+                    .join("repo")
+                    .join("worktrees")
+            )
+        );
 
         let (ghes_app, _ghes_dir) = app_with_repo("git.corp.example");
         assert_eq!(ghes_app.worktree_scan_roots().len(), 1);
@@ -3111,9 +3117,10 @@ mod tests {
         app.workers.push(test_worker(4, legacy_running.clone()));
 
         let rows = app.worktree_rows();
-        assert!(rows
-            .iter()
-            .any(|r| r.path == legacy_orphan && r.kind == WorktreeKind::Orphan));
+        assert!(
+            rows.iter()
+                .any(|r| r.path == legacy_orphan && r.kind == WorktreeKind::Orphan)
+        );
         assert!(rows.iter().any(|r| r.path == legacy_running
             && matches!(r.kind, WorktreeKind::Running { pr_number: 4, .. })));
         assert_eq!(app.cleanup_candidates(), vec![legacy_orphan]);
@@ -4615,10 +4622,11 @@ mod tests {
         ));
         app.evaluations.insert(pr.number, evaluate(&pr, "me"));
         app.prs = vec![pr];
-        assert!(app
-            .evaluation_of(42)
-            .map(|e| e.is_actionable())
-            .unwrap_or(false));
+        assert!(
+            app.evaluation_of(42)
+                .map(|e| e.is_actionable())
+                .unwrap_or(false)
+        );
         let mut closed = base_pr();
         closed.state = PrState::Merged;
         let (worker_tx, _worker_rx) = mpsc::unbounded_channel();

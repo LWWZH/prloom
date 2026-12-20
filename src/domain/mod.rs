@@ -684,10 +684,11 @@ mod tests {
             Conclusion::Failure,
         ));
         let ev = evaluate(&pr, "me");
-        assert!(ev
-            .reasons
-            .iter()
-            .any(|r| matches!(r, ActionableReason::CiFailure { .. })));
+        assert!(
+            ev.reasons
+                .iter()
+                .any(|r| matches!(r, ActionableReason::CiFailure { .. }))
+        );
     }
 
     #[test]
@@ -882,10 +883,12 @@ mod tests {
         let mut pr = base_pr();
         pr.checks
             .push(check("legacy", "aaa111", status, conclusion));
-        assert!(evaluate(&pr, "me")
-            .reasons
-            .iter()
-            .any(|r| matches!(r, ActionableReason::CiFailure { .. })));
+        assert!(
+            evaluate(&pr, "me")
+                .reasons
+                .iter()
+                .any(|r| matches!(r, ActionableReason::CiFailure { .. }))
+        );
     }
 
     #[test]
@@ -1065,10 +1068,11 @@ mod tests {
         pr.reviews
             .push(review("rev", "CHANGES_REQUESTED", "aaa111"));
         let ev = evaluate(&pr, "me");
-        assert!(ev
-            .reasons
-            .iter()
-            .any(|r| matches!(r, ActionableReason::ReviewChanges { .. })));
+        assert!(
+            ev.reasons
+                .iter()
+                .any(|r| matches!(r, ActionableReason::ReviewChanges { .. }))
+        );
         assert!(!ev.carry_over);
     }
 

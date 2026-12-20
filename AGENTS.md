@@ -8,7 +8,7 @@ comments + tests as the spec.
 ## Commands
 
 ```bash
-cargo fmt --check            # rustfmt (edition 2021)
+cargo fmt --check            # rustfmt (edition 2024)
 cargo check
 cargo test --locked          # unit tests + tests/smoke.rs (binary, via CARGO_BIN_EXE_prloom); CI parity
 cargo test --locked <substr> # single test, e.g. cargo test --locked settling_blocks

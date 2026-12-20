@@ -1,9 +1,10 @@
-use crate::app::{App, Filter, PrepStage, WorktreeKind, SHUTDOWN_GRACE};
+use crate::app::{App, Filter, PrepStage, SHUTDOWN_GRACE, WorktreeKind};
 use crate::domain::*;
 use crate::logging::event::LogLevel;
 use crate::tracking::engine::Phase;
 use crate::worker::backend::WorkerBackend;
 use ratatui::{
+    Frame,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -11,7 +12,6 @@ use ratatui::{
         Block, Borders, Clear, Gauge, HighlightSpacing, List, ListItem, ListState, Paragraph,
         Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
     },
-    Frame,
 };
 use unicode_width::UnicodeWidthChar;
 
@@ -241,11 +241,16 @@ pub fn draw(frame: &mut Frame, app: &App) {
     let size = frame.area();
     if let Some(err) = &app.fatal_error {
         let mut lines = vec![
-            Line::from(Span::styled("Prloom cannot start in this directory", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD))),
+            Line::from(Span::styled(
+                "Prloom cannot start in this directory",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            )),
             Line::from(""),
             Line::from(err.clone()),
             Line::from(""),
-            Line::from("Prloom must run inside a cloned GitHub repository with an `upstream` or `origin` remote."),
+            Line::from(
+                "Prloom must run inside a cloned GitHub repository with an `upstream` or `origin` remote.",
+            ),
             Line::from("Press `r` to retry detection, `q` to quit."),
         ];
         // Action keys answered in this state (A/a/f/o) set a status
@@ -1453,10 +1458,10 @@ fn draw_in_progress(frame: &mut Frame, app: &App, area: Rect) {
         items.push(ListItem::new(Line::from(spans)));
     }
     let mut state = ListState::default();
-    if let Some(sel) = app.selection_index() {
-        if sel < running.len() {
-            state.select(Some(sel));
-        }
+    if let Some(sel) = app.selection_index()
+        && sel < running.len()
+    {
+        state.select(Some(sel));
     }
     frame.render_stateful_widget(
         List::new(items)
@@ -1505,10 +1510,10 @@ fn draw_in_progress(frame: &mut Frame, app: &App, area: Rect) {
         )));
     }
     let mut qstate = ListState::default();
-    if let Some(sel) = app.selection_index() {
-        if sel >= running.len() {
-            qstate.select(Some(sel - running.len()));
-        }
+    if let Some(sel) = app.selection_index()
+        && sel >= running.len()
+    {
+        qstate.select(Some(sel - running.len()));
     }
     frame.render_stateful_widget(
         List::new(qitems)
@@ -1852,10 +1857,10 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
                 format!("{name} ✗ missing"),
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
             ));
-            if let Some(e) = err {
-                if let Some(first) = e.lines().next() {
-                    spans.push(Span::styled(format!(" ({})", truncate(first, 48)), dim));
-                }
+            if let Some(e) = err
+                && let Some(first) = e.lines().next()
+            {
+                spans.push(Span::styled(format!(" ({})", truncate(first, 48)), dim));
             }
         }
     };
@@ -2072,7 +2077,7 @@ impl PrStateLabel for PullRequestSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::{backend::TestBackend, Terminal};
+    use ratatui::{Terminal, backend::TestBackend};
     use std::path::PathBuf;
 
     fn rendered_row(app: &App, width: u16, y: u16) -> String {

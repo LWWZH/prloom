@@ -288,8 +288,8 @@ mod tests {
     }
     #[tokio::test]
     async fn deps_required_ignores_missing_unselected_backends() {
-        use crate::command::fake::FakeRunner;
         use crate::command::CommandOutput;
+        use crate::command::fake::FakeRunner;
         let r = FakeRunner::new();
         let missing = |stderr: &str| CommandOutput {
             code: Some(127),

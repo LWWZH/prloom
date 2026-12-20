@@ -328,10 +328,10 @@ fn update_progress(
     progress: &Option<Arc<Mutex<FetchProgress>>>,
     f: impl FnOnce(&mut FetchProgress),
 ) {
-    if let Some(p) = progress {
-        if let Ok(mut g) = p.lock() {
-            f(&mut g);
-        }
+    if let Some(p) = progress
+        && let Ok(mut g) = p.lock()
+    {
+        f(&mut g);
     }
 }
 
@@ -1238,8 +1238,8 @@ mod tests {
 
     #[tokio::test]
     async fn update_pr_branch_pins_put_endpoint_and_expected_sha() {
-        use crate::command::fake::FakeRunner;
         use crate::command::CommandOutput;
+        use crate::command::fake::FakeRunner;
         let runner = Arc::new(FakeRunner::new());
         // 202 accepts may carry an empty body; success must not
         // depend on parsing any JSON back.
@@ -1276,8 +1276,8 @@ mod tests {
 
     #[tokio::test]
     async fn update_pr_branch_failure_surfaces_gh_message_without_retry() {
-        use crate::command::fake::FakeRunner;
         use crate::command::CommandOutput;
+        use crate::command::fake::FakeRunner;
         // 422 (head moved / conflict / already up to date) and 403
         // (missing permission) keep GitHub's message; even a
         // retryable-looking 502 is sent exactly once because this

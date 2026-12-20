@@ -3,12 +3,12 @@
 //! Runs as one async task per worker; communicates back through a
 //! channel so the TUI loop never blocks on it.
 
-use crate::command::{kill_process_tree, resolve_program, CommandRunner};
+use crate::command::{CommandRunner, kill_process_tree, resolve_program};
 use crate::domain::{Evaluation, PullRequestSnapshot};
 use crate::git::worktree;
 use crate::tracking::engine::{DispatchSource, WorkerOutcome};
 use crate::worker::backend::WorkerBackend;
-use crate::worker::manager::{decide_outcome, WorkerStatus};
+use crate::worker::manager::{WorkerStatus, decide_outcome};
 use crate::worker::prompt::build_prompt;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};

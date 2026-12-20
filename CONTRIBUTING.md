@@ -28,7 +28,7 @@ cargo build
 ## Commands
 
 ```bash
-cargo fmt --check            # formatting (rustfmt, edition 2021)
+cargo fmt --check            # formatting (rustfmt, edition 2024)
 cargo check
 cargo test                   # 131 in-module unit tests + tests/smoke.rs (2)
 cargo test <name-substr>     # single test, e.g. cargo test settling_blocks

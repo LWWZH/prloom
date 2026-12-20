@@ -103,10 +103,10 @@ impl Default for PersistedState {
 
 /// `%LOCALAPPDATA%\Prloom` on Windows; `~/.local/share/prloom` elsewhere.
 pub fn data_root() -> PathBuf {
-    if let Ok(v) = std::env::var("LOCALAPPDATA") {
-        if !v.is_empty() {
-            return PathBuf::from(v).join("Prloom");
-        }
+    if let Ok(v) = std::env::var("LOCALAPPDATA")
+        && !v.is_empty()
+    {
+        return PathBuf::from(v).join("Prloom");
     }
     if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
         return PathBuf::from(home)

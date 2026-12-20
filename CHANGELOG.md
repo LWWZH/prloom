@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Migrated the crate from Rust edition 2021 to edition 2024 (internal
+  only, no behavior change). Edition 2024 requires Rust 1.85+; the
+  project's latest-stable floor (1.100) is unchanged. Formatting and
+  clippy now run under the 2024 style edition (import ordering,
+  let-chains in place of nested `if let`s).
+
 ## [0.1.1] - 2026-12-21
 
 ### Added

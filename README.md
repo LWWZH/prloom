@@ -393,7 +393,7 @@ directory by hand once it is empty.
 
 ## Development
 
-Requires the latest stable Rust (**1.100+**, edition 2021;
+Requires the latest stable Rust (**1.100+**, edition 2024;
 `rust-version = "1.100"` in `Cargo.toml`, verified by a dedicated CI job).
 Prloom tracks latest stable only — older Rust versions are not supported.
 When adopting a newer Rust release, bump `rust-version` in `Cargo.toml`

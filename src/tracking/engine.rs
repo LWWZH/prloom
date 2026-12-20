@@ -337,10 +337,10 @@ pub fn decide(
         }
         // Name the unusual state only when nothing is pending —
         // mirrors the UI's pending-first precedence (`Waiting CI`).
-        if !pr.has_pending_current_checks() {
-            if let Some(c) = pr.dominant_unusual_check() {
-                return Decision::Wait(format!("unusual CI state: {}", c.state_word()));
-            }
+        if !pr.has_pending_current_checks()
+            && let Some(c) = pr.dominant_unusual_check()
+        {
+            return Decision::Wait(format!("unusual CI state: {}", c.state_word()));
         }
         return Decision::Wait("no actionable reasons".into());
     }
