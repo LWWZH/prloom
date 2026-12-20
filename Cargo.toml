@@ -1,6 +1,6 @@
 [package]
 name = "prloom"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 # Policy: Prloom tracks the latest stable Rust; older versions are not
 # supported (the locked deps would build on 1.88+, but the declared floor

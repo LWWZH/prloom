@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-21
+
 ### Added
 
 - Update selected PR with its base branch: press `u` on the Dashboard (or
@@ -27,6 +29,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hand-editing state. The reset dispatches nothing by itself — the next
   automatic decision still passes every gate, and settlement state is
   never touched.
+- Open selected PR in browser: press `o` on the Dashboard (or the
+  `[ Open PR #N in browser (o) ]` button in the expanded Details pane)
+  to open the PR in your default browser without leaving the TUI.
+  Success/failure is confirmed in the status bar, with failures also
+  logged; opening the browser dispatches nothing.
 - Pluggable worker backends: in addition to OpenCode (still the default),
   workers can now run under Claude Code, OpenAI Codex, or GitHub Copilot
   CLI, selected with the new persisted **Worker backend** setting
@@ -62,6 +69,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Unusual CI check states are no longer treated as passing:
+  `ACTION_REQUIRED`, `CANCELLED`, `STALE`, and unknown/missing
+  conclusions are terminal but never clean, so such PRs wait — named by
+  a per-kind status (e.g. *Waiting CI action*, *CI cancelled*) — instead
+  of labelling Mergeable or settling as Waiting Merge, and no worker is
+  dispatched for them. Skipped/neutral still count as passing (shown
+  distinctly), pending states still block the settlement gate, and an
+  unrecognised raw state value is preserved (`unknown: <raw>`) and
+  logged once per distinct value per run.
+- Needs Attention header count and Dashboard badge now share a single
+  count over the listed PRs, and a PR's status label mirrors the
+  dispatch gates (details unavailable > head not writable > budget
+  exhausted), so the counters no longer diverge from the rows shown or
+  the reasons dispatch waits. PRs with only unusual-terminal checks
+  (e.g. `ACTION_REQUIRED`) count as Waiting, not Needs Attention.
 - Worktree cleanup no longer deletes trees inline: unregistering a
   worktree is now registration-only (`git worktree remove` could stall
   ~60s on large `node_modules` trees and fail mid-delete), tree deletion
@@ -111,5 +133,6 @@ First public release.
 - Split, batched GitHub GraphQL polling resilient to gateway flakes;
   degraded rows are display-only and never dispatched.
 
-[Unreleased]: https://github.com/LWWZH/prloom/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/LWWZH/prloom/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/LWWZH/prloom/releases/tag/v0.1.1
 [0.1.0]: https://github.com/LWWZH/prloom/releases/tag/v0.1.0
