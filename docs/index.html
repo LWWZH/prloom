@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Prloom — your open PRs, fixed by your own AI agent</title>
+<meta name="description" content="Prloom is a Rust TUI that tracks your open GitHub PRs and dispatches isolated AI coding-agent workers (OpenCode, Claude Code, Codex, Copilot CLI) to fix conflicts, CI failures, and review feedback.">
+<meta property="og:title" content="Prloom — your open PRs, fixed by your own AI agent">
+<meta property="og:description" content="A single-binary Rust TUI: round budgets, deduplication, and settlement gates keep AI workers from spamming your branches.">
+<meta property="og:image" content="https://lwwzh.github.io/prloom/assets/social-preview.png">
+<meta property="og:url" content="https://lwwzh.github.io/prloom/">
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0d1117; --fg: #e6edf3; --muted: #8b949e;
+    --accent: #58a6ff; --border: #30363d; --card: #161b22;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font: 16px/1.6 -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  main { max-width: 960px; margin: 0 auto; padding: 48px 20px 64px; }
+  h1 { font-size: 44px; margin: 0 0 8px; letter-spacing: -0.02em; }
+  .tagline { font-size: 19px; color: var(--muted); margin: 0 0 28px; max-width: 640px; }
+  .shot { width: 100%; border: 1px solid var(--border); border-radius: 12px; display: block; }
+  .caption { color: var(--muted); font-size: 14px; text-align: center; margin: 10px 0 36px; }
+  h2 { font-size: 22px; margin: 36px 0 12px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px 18px; }
+  .card strong { display: block; margin-bottom: 6px; }
+  .card p { margin: 0; color: var(--muted); font-size: 14px; }
+  code, pre { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; }
+  pre {
+    background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+    padding: 14px 16px; overflow-x: auto; font-size: 14px;
+  }
+  a { color: var(--accent); }
+  .btn {
+    display: inline-block; background: var(--accent); color: #0d1117; font-weight: 600;
+    padding: 10px 20px; border-radius: 8px; text-decoration: none; margin-right: 10px;
+  }
+  .btn.ghost { background: transparent; color: var(--accent); border: 1px solid var(--border); }
+  footer { color: var(--muted); font-size: 14px; margin-top: 56px; border-top: 1px solid var(--border); padding-top: 20px; }
+  ul.tight { margin: 8px 0; padding-left: 22px; color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Prloom</h1>
+  <p class="tagline">Your open PRs, fixed by your own AI agent. Prloom watches the
+  PRs you authored and dispatches an isolated worker — OpenCode by default, or
+  Claude Code, Codex, or Copilot CLI — to fix conflicts, failing CI, and
+  unresolved review feedback.</p>
+
+  <img class="shot" src="assets/dashboard.png" alt="Prloom dashboard against the prloom-demo sandbox: two PRs need attention, the selected failing-CI PR expanded in Details">
+  <p class="caption">Dashboard against the prloom-demo sandbox — broken-on-purpose PRs you can safely try Prloom on.</p>
+
+  <p>
+    <a class="btn" href="https://github.com/LWWZH/prloom/releases/latest">Download a release</a>
+    <a class="btn ghost" href="https://github.com/LWWZH/prloom-demo">Try the demo sandbox</a>
+  </p>
+
+  <h2>Quick start</h2>
+  <p>You need <code>git</code>, an authenticated GitHub CLI (<code>gh auth login</code>),
+  and one worker backend CLI. Then run Prloom inside any cloned repository:</p>
+  <pre>git clone https://github.com/LWWZH/prloom-demo.git
+cd prloom-demo
+prloom          # press r on a PR to dispatch a worker</pre>
+  <ul class="tight">
+    <li>Linux (x86_64): <code>prloom-x86_64-unknown-linux-gnu.tar.gz</code></li>
+    <li>Windows (x86_64): <code>prloom-x86_64-pc-windows-msvc.zip</code></li>
+    <li>macOS (Apple Silicon): <code>prloom-aarch64-apple-darwin.tar.gz</code></li>
+  </ul>
+
+  <h2>Why it is safe to let an agent push</h2>
+  <div class="cards">
+    <div class="card"><strong>One dispatch gate</strong><p>Episode round budgets, same-signature dedup, and a settlement gate decide every dispatch — automatic, manual, and pre-launch revalidation alike.</p></div>
+    <div class="card"><strong>Isolated workers</strong><p>Each round runs in a detached git worktree and pushes only to the PR's own head ref — never the base branch, never force-pushed.</p></div>
+    <div class="card"><strong>Off by default</strong><p>Auto-resolve starts OFF. Review the Dashboard, resolve manually with <code>r</code>, and only then consider turning automation on.</p></div>
+  </div>
+
+  <footer>
+    <a href="https://github.com/LWWZH/prloom">GitHub repository</a> ·
+    <a href="https://github.com/LWWZH/prloom/blob/main/README.md">Documentation</a> ·
+    <a href="https://github.com/LWWZH/prloom/releases">Releases</a> · MIT License
+  </footer>
+</main>
+</body>
+</html>

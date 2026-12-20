@@ -4,9 +4,17 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/rust-1.100%2B-orange.svg)
 
-Track your own open GitHub PRs and dispatch isolated workers — using OpenCode
-by default, or Claude Code, Codex, or Copilot CLI if you select them — to fix
-actionable problems.
+Your open PRs, fixed by your own AI agent. Prloom tracks the GitHub PRs you
+authored and dispatches an isolated worker — OpenCode by default, or Claude
+Code, Codex, or Copilot CLI if you select one — into a per-PR worktree to
+fix merge conflicts, failing CI, and unresolved review feedback. Round
+budgets, same-signature deduplication, and a settlement gate keep it from
+spamming your branches.
+
+![Prloom dashboard against the prloom-demo sandbox: filter chips with counts, three PRs listed, the selected failing-CI PR expanded in Details below](https://raw.githubusercontent.com/LWWZH/prloom/main/docs/assets/dashboard.png)
+
+*Dashboard against the [`prloom-demo`](https://github.com/LWWZH/prloom-demo)
+sandbox — intentionally broken PRs you can safely try Prloom on.*
 
 **Status:** pre-1.0 — APIs, settings, and the state schema may change
 between minor releases, and `main` may be ahead of the latest tagged
@@ -40,6 +48,7 @@ Highlights:
 
 ## Contents
 
+- [Quick start](#quick-start)
 - [How it works](#how-it-works)
   - [What counts as actionable](#what-counts-as-actionable)
   - [Key rules and safety properties](#key-rules-and-safety-properties)
@@ -52,6 +61,30 @@ Highlights:
 - [Troubleshooting](#troubleshooting)
 - [Windows notes](#windows-notes)
 - [License](#license)
+
+## Quick start
+
+You need `git`, an authenticated GitHub CLI (`gh auth login`, with the
+`repo` scope), and one worker backend CLI (OpenCode by default) — see
+[Prerequisites](#prerequisites) for the details.
+
+Download the archive for your platform from the
+[latest GitHub Release](https://github.com/LWWZH/prloom/releases/latest),
+extract it (each archive contains a folder with the binary plus
+`README.md`, `LICENSE`, and `CHANGELOG.md`), and run `prloom`
+(`prloom.exe` on Windows):
+
+| Platform | Archive |
+|---|---|
+| Linux (x86_64) | `prloom-x86_64-unknown-linux-gnu.tar.gz` |
+| Windows (x86_64) | `prloom-x86_64-pc-windows-msvc.zip` |
+| macOS (Apple Silicon) | `prloom-aarch64-apple-darwin.tar.gz` |
+
+Run it from inside any cloned GitHub repository, or from anywhere with
+`prloom --cwd /path/to/repo`. To try it risk-free first, clone the
+[`prloom-demo`](https://github.com/LWWZH/prloom-demo) sandbox — its PRs
+are broken on purpose (failing CI, a merge conflict) — and press `r` on
+one of them. Prefer building from source? See [Build & run](#build--run).
 
 ## How it works
 
@@ -197,19 +230,7 @@ problem and exit cleanly.
 
 ## Build & run
 
-### Prebuilt binaries
-
-Download the archive for your platform from the
-[latest GitHub Release](https://github.com/LWWZH/prloom/releases/latest),
-extract it (each archive contains a folder with the binary plus
-`README.md`, `LICENSE`, and `CHANGELOG.md`), and run `prloom`
-(`prloom.exe` on Windows) from inside any cloned GitHub repository:
-
-| Platform | Archive |
-|---|---|
-| Linux (x86_64) | `prloom-x86_64-unknown-linux-gnu.tar.gz` |
-| Windows (x86_64) | `prloom-x86_64-pc-windows-msvc.zip` |
-| macOS (Apple Silicon) | `prloom-aarch64-apple-darwin.tar.gz` |
+Prebuilt binaries are covered in [Quick start](#quick-start).
 
 ### From source
 
