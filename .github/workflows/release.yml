@@ -180,6 +180,17 @@ jobs:
           path: dist
           merge-multiple: true
 
+      # checksums.txt is the single source of truth for downstream
+      # package manifests (Scoop autoupdate, Homebrew formula, winget):
+      # one SHA-256 per release asset, plain `sha256sum` output format.
+      - name: Generate checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum prloom-*.tar.gz prloom-*.zip > checksums.txt
+          cat checksums.txt
+
       - name: Create release
         uses: softprops/action-gh-release@v3
         with:

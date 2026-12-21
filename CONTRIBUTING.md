@@ -94,6 +94,35 @@ Run the same commands locally before opening a PR.
   A live run dispatches real workers that push to real PR head branches;
   only do that from your own terminal, in a repo you designate.
 
+## Cutting a release
+
+Release automation lives in `.github/workflows/release.yml`: pushing a
+`vX.Y.Z` tag builds the three platform archives, generates `checksums.txt`
+(SHA-256 per asset — the source of truth for the package manifests below),
+and publishes the GitHub Release with conventional-commit notes.
+
+1. Bump `version` in `Cargo.toml` to `X.Y.Z` (the tag must match it) and
+   run the usual checks (`cargo fmt --check`, clippy, `cargo test --locked`).
+2. Tag `vX.Y.Z` and push it; wait for the Release workflow to publish.
+3. Verify the Release page lists the three archives **and** `checksums.txt`.
+4. **`cargo publish --locked`** (manual on purpose — no standing token in
+   CI). Verify with `cargo search prloom`.
+5. Package manifests — each updates from the Release, independently:
+   - **Scoop** (`LWWZH/scoop-bucket`): the bucket's excavator workflow
+     auto-updates `bucket/prloom.json` within hours; no action needed.
+   - **Homebrew** (`LWWZH/homebrew-tap`): the tap's scheduled workflow
+     rewrites the formula's URL/SHA-256 and only commits after
+     `brew audit`/`brew test` pass.
+   - **Winget** (`LWWZH.Prloom`): `.github/workflows/winget.yml` auto-opens
+     the new-version PR against `microsoft/winget-pkgs` (needs the
+     `WINGET_TOKEN` secret); merge it when upstream approves.
+6. Awesome-list milestones (check weekly; thresholds are upstream rules):
+   - at 25 stars and repo age ≥ 30 days: submit to
+     `awesome-opencode/awesome-opencode` (`data/projects/prloom.yaml`);
+   - at 50 stars or 2000 crates.io downloads: submit to
+     `rust-unofficial/awesome-rust` and `rothgar/awesome-tuis`
+     (the latter has no star threshold and is submitted immediately).
+
 ## Reporting bugs
 
 Use the bug-report issue template and include your Prloom version, OS and
