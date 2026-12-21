@@ -24,7 +24,20 @@ jobs:
     name: Submit winget manifest PR
     runs-on: windows-latest
     steps:
-      - uses: vedantmgoyal9/winget-releaser@v2
+      - name: Check for WINGET_TOKEN
+        id: token
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          if [ -z "$WINGET_TOKEN" ]; then
+            echo "has=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::WINGET_TOKEN secret is not set; skipping winget submission for this release."
+          else
+            echo "has=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: steps.token.outputs.has == 'true'
+        uses: vedantmgoyal9/winget-releaser@v2
         with:
           identifier: LWWZH.Prloom
           installers-regex: 'prloom-.*-windows.*\.zip$'

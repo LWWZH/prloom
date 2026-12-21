@@ -113,7 +113,7 @@ release binaries (Intel Macs build from source):
 
 ```bash
 brew tap LWWZH/prloom https://github.com/LWWZH/homebrew-tap
-brew install prloom
+brew install prloom   # Homebrew 7 may require: HOMEBREW_DEVELOPER=1 brew trust lwwzh/prloom
 ```
 
 To try it risk-free first, clone the
