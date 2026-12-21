@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Recording stub for the Prloom demo GIF: behaves like an agent that
+# reads the prompt, fixes multiply() in calc.py, runs the tests, exits.
+for a in "$@"; do
+  if [ "$a" = "--version" ] || [ "$a" = "-v" ] || [ "$a" = "version" ]; then
+    echo "opencode 1.0.0-stub"
+    exit 0
+  fi
+done
+
+echo "Investigating the failing test..."
+sleep 2
+python3 - <<'PY'
+import re
+src = open("calc.py").read()
+new, n = re.subn(r"(def multiply\(a, b\):\n    return )a \+ b", r"\g<1>a * b", src)
+if n != 1:
+    print("stub: multiply pattern not found (wrong PR?)")
+    raise SystemExit(1)
+open("calc.py", "w").write(new)
+print("Found it: multiply() was adding instead of multiplying. Fixed.")
+PY
+echo "Running the test suite..."
+sleep 1
+python3 -m unittest discover -s tests 2>&1 | tail -n 3
+echo "All tests pass. Done."
+exit 0

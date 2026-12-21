@@ -13,7 +13,7 @@ fix merge conflicts, failing CI, and unresolved review feedback. Round
 budgets, same-signature deduplication, and a settlement gate keep it from
 spamming your branches.
 
-![Prloom dashboard against the prloom-demo sandbox: filter chips with counts, three PRs listed, the selected failing-CI PR expanded in Details below](https://raw.githubusercontent.com/LWWZH/prloom/main/docs/assets/dashboard.png)
+![Animated demo: in the prloom-demo sandbox, PR #1 starts Needs Attention with failing checks; pressing r dispatches a worker that fixes it, CI goes green, and the PR settles to Waiting Merge](https://raw.githubusercontent.com/LWWZH/prloom/main/docs/assets/demo.gif)
 
 *Dashboard against the [`prloom-demo`](https://github.com/LWWZH/prloom-demo)
 sandbox — intentionally broken PRs you can safely try Prloom on.*
