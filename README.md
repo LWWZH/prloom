@@ -6,12 +6,12 @@
 [![Crates.io](https://img.shields.io/crates/v/prloom)](https://crates.io/crates/prloom)
 [![Crates.io downloads](https://img.shields.io/crates/d/prloom)](https://crates.io/crates/prloom)
 
-Your open PRs, fixed by your own AI agent. Prloom tracks the GitHub PRs you
-authored and dispatches an isolated worker — OpenCode by default, or Claude
-Code, Codex, or Copilot CLI if you select one — into a per-PR worktree to
-fix merge conflicts, failing CI, and unresolved review feedback. Round
-budgets, same-signature deduplication, and a settlement gate keep it from
-spamming your branches.
+Vibe-coded more PRs than you can maintain? Prloom tracks the GitHub PRs
+you authored and dispatches your own AI agent — OpenCode by default, or
+Claude Code, Codex, or Copilot CLI if you select one — into an isolated
+per-PR worktree to finish them: merge conflicts, failing CI, and
+unresolved review feedback. Round budgets, same-signature deduplication,
+and a settlement gate keep the rescue missions from becoming new messes.
 
 ![Animated demo: in the prloom-demo sandbox, PR #1 starts Needs Attention with failing checks; pressing r dispatches a worker that fixes it, CI goes green, and the PR settles to Waiting Merge](https://raw.githubusercontent.com/LWWZH/prloom/main/docs/assets/demo.gif)
 
