@@ -3,6 +3,8 @@
 [![CI](https://github.com/LWWZH/prloom/actions/workflows/ci.yml/badge.svg)](https://github.com/LWWZH/prloom/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/rust-1.100%2B-orange.svg)
+[![Crates.io](https://img.shields.io/crates/v/prloom)](https://crates.io/crates/prloom)
+[![Crates.io downloads](https://img.shields.io/crates/d/prloom)](https://crates.io/crates/prloom)
 
 Your open PRs, fixed by your own AI agent. Prloom tracks the GitHub PRs you
 authored and dispatches an isolated worker — OpenCode by default, or Claude
@@ -81,7 +83,16 @@ extract it (each archive contains a folder with the binary plus
 | macOS (Apple Silicon) | `prloom-aarch64-apple-darwin.tar.gz` |
 
 Run it from inside any cloned GitHub repository, or from anywhere with
-`prloom --cwd /path/to/repo`. To try it risk-free first, clone the
+`prloom --cwd /path/to/repo`.
+
+Or install from crates.io (this path requires the latest stable Rust,
+1.100+; the prebuilt binaries above have no such requirement):
+
+```bash
+cargo install prloom
+```
+
+To try it risk-free first, clone the
 [`prloom-demo`](https://github.com/LWWZH/prloom-demo) sandbox — its PRs
 are broken on purpose (failing CI, a merge conflict) — and press `r` on
 one of them. Prefer building from source? See [Build & run](#build--run).
@@ -234,9 +245,11 @@ Prebuilt binaries are covered in [Quick start](#quick-start).
 
 ### From source
 
-Requires the latest stable Rust (see [Development](#development)):
+Requires the latest stable Rust (see [Development](#development)). Install
+the published crate, or build this checkout:
 
 ```bash
+cargo install prloom       # from crates.io
 cargo build --release --locked
 # from inside any cloned GitHub repository:
 target/release/prloom                # Windows: target\release\prloom.exe
