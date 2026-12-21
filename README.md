@@ -92,6 +92,22 @@ Or install from crates.io (this path requires the latest stable Rust,
 cargo install prloom
 ```
 
+On Windows, [Scoop](https://scoop.sh) users can instead install from the
+maintained bucket (auto-updated from each release):
+
+```powershell
+scoop bucket add prloom https://github.com/LWWZH/scoop-bucket
+scoop install prloom/prloom
+```
+
+On macOS and Linux, the [Homebrew](https://brew.sh) tap provides the same
+release binaries (Intel Macs build from source):
+
+```bash
+brew tap LWWZH/prloom https://github.com/LWWZH/homebrew-tap
+brew install prloom
+```
+
 To try it risk-free first, clone the
 [`prloom-demo`](https://github.com/LWWZH/prloom-demo) sandbox — its PRs
 are broken on purpose (failing CI, a merge conflict) — and press `r` on

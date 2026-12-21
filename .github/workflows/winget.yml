@@ -1,0 +1,31 @@
+name: Winget
+
+# Auto-opens a "New version: LWWZH.Prloom version X.Y.Z" PR against
+# microsoft/winget-pkgs for each published GitHub Release. The initial
+# manifest set was submitted by hand; this workflow keeps later versions
+# in sync. Upstream's validation bot + review are the gate, so a bad
+# manifest can never land silently. Deliberately separate from
+# release.yml: a winget-side failure must not fail a release.
+#
+# Required secret: WINGET_TOKEN — a classic PAT with the `public_repo`
+# scope (the winget-releaser action needs it to fork/PR upstream; it
+# rejects fine-grained tokens). Set it under Settings -> Secrets and
+# variables -> Actions. Until it is set, runs of this workflow fail
+# without affecting releases; versions can still be submitted manually.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  winget:
+    name: Submit winget manifest PR
+    runs-on: windows-latest
+    steps:
+      - uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: LWWZH.Prloom
+          installers-regex: 'prloom-.*-windows.*\.zip$'
+          token: ${{ secrets.WINGET_TOKEN }}
