@@ -3,9 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Prloom — finish the PRs you vibe-coded</title>
-<meta name="description" content="Vibe-coded more PRs than you can maintain? Prloom is a Rust TUI that tracks your open GitHub PRs and dispatches your own AI coding-agent workers (OpenCode, Claude Code, Codex, Copilot CLI) into isolated worktrees to finish them — conflicts, CI failures, and review feedback.">
-<meta property="og:title" content="Prloom — finish the PRs you vibe-coded">
+<title>Prloom — your open PRs, fixed by your own AI agent</title>
+<meta name="description" content="Prloom is a Rust TUI that tracks your open GitHub PRs and dispatches isolated AI coding-agent workers (OpenCode, Claude Code, Codex, Copilot CLI) to fix conflicts, CI failures, and review feedback.">
+<meta property="og:title" content="Prloom — your open PRs, fixed by your own AI agent">
 <meta property="og:description" content="A single-binary Rust TUI: round budgets, deduplication, and settlement gates keep AI workers from spamming your branches.">
 <meta property="og:image" content="https://lwwzh.github.io/prloom/assets/social-preview.png">
 <meta property="og:url" content="https://lwwzh.github.io/prloom/">
@@ -48,10 +48,10 @@
 <body>
 <main>
   <h1>Prloom</h1>
-  <p class="tagline">Vibe-coded more PRs than you can maintain? Prloom watches
-  the PRs you authored and dispatches your own agent — OpenCode by default, or
-  Claude Code, Codex, or Copilot CLI — into isolated worktrees to finish the
-  half-done ones: conflicts, failing CI, and unresolved review feedback.</p>
+  <p class="tagline">Your open PRs, fixed by your own AI agent. Prloom watches the
+  PRs you authored and dispatches an isolated worker — OpenCode by default, or
+  Claude Code, Codex, or Copilot CLI — to fix conflicts, failing CI, and
+  unresolved review feedback.</p>
 
   <img class="shot" src="assets/demo.gif" alt="Animated demo: in the prloom-demo sandbox, PR #1 starts with failing CI; pressing r dispatches a worker that fixes it, CI goes green, and the PR settles to Waiting Merge">
   <p class="caption">Dashboard against the prloom-demo sandbox — broken-on-purpose PRs you can safely try Prloom on.</p>
