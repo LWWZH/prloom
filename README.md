@@ -6,12 +6,12 @@
 [![Crates.io](https://img.shields.io/crates/v/prloom)](https://crates.io/crates/prloom)
 [![Crates.io downloads](https://img.shields.io/crates/d/prloom)](https://crates.io/crates/prloom)
 
-Vibe-coded more PRs than you can maintain? Prloom tracks the GitHub PRs
-you authored and dispatches your own AI agent — OpenCode by default, or
-Claude Code, Codex, or Copilot CLI if you select one — into an isolated
-per-PR worktree to finish them: merge conflicts, failing CI, and
-unresolved review feedback. Round budgets, same-signature deduplication,
-and a settlement gate keep the rescue missions from becoming new messes.
+Your open PRs, fixed by your own AI agent. Prloom tracks the GitHub PRs you
+authored and dispatches an isolated worker — OpenCode by default, or Claude
+Code, Codex, or Copilot CLI if you select one — into a per-PR worktree to
+fix merge conflicts, failing CI, and unresolved review feedback. Round
+budgets, same-signature deduplication, and a settlement gate keep it from
+spamming your branches.
 
 ![Animated demo: in the prloom-demo sandbox, PR #1 starts Needs Attention with failing checks; pressing r dispatches a worker that fixes it, CI goes green, and the PR settles to Waiting Merge](https://raw.githubusercontent.com/LWWZH/prloom/main/docs/assets/demo.gif)
 
@@ -29,6 +29,14 @@ selected in Settings, OpenCode by default) into a per-PR git worktree to fix
 issues such as merge conflicts, failing CI, and unresolved review feedback.
 Fixes are committed and pushed back to each PR's own head branch (never
 force-pushed, never to the base branch).
+
+**Why it exists.** AI-assisted development made opening PRs cheap and
+maintaining them the bottleneck: agent sessions end, context evaporates,
+branches rot against a moving `main`, and half-finished work expires before
+it lands. Prloom was built for that reality — tracking every open PR you
+authored, and sending your own agent back to finish the stuck ones, with
+the budgets, deduplication, and settlement gate above making sure automated
+fixing doesn't create new messes.
 
 Highlights:
 
