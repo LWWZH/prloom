@@ -11,6 +11,10 @@ name: Release
 on:
   push:
     tags: ["v*.*.*"]
+  # Manual dispatch builds the matrix without publishing (the release
+  # job below is tag-only), so a branch can dry-run every target —
+  # including the native ARM64 Linux build — before a tag is pushed.
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -26,6 +30,12 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             artifact: prloom-x86_64-unknown-linux-gnu
+            bin: prloom
+          # Native ARM64 runner (there is no ubuntu-latest-arm label):
+          # avoids a cross-linker and qemu for the smoke test below.
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            artifact: prloom-aarch64-unknown-linux-gnu
             bin: prloom
           - os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -46,6 +56,14 @@ jobs:
 
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
+
+      # Runs natively on the ARM64 runner; proves the binary executes
+      # on ARM Linux before it is packaged (issue #27 acceptance).
+      - name: Smoke-test binary (Linux ARM64)
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          target/${{ matrix.target }}/release/${{ matrix.bin }} --version
+          file target/${{ matrix.target }}/release/${{ matrix.bin }}
 
       - name: Package (Unix)
         if: runner.os != 'Windows'
@@ -87,6 +105,9 @@ jobs:
 
   release:
     name: Publish GitHub Release
+    # Tag pushes only: a workflow_dispatch dry-run builds (and uploads)
+    # the artifacts above but must never create a GitHub Release.
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
