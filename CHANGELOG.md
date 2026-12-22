@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Prebuilt Linux ARM64 release binary (`prloom-aarch64-unknown-linux-gnu.tar.gz`,
+  built on a native ARM64 GitHub runner and smoke-tested with
+  `prloom --version` in the release workflow), so ARM Linux users
+  (Raspberry Pi, ARM servers, Asahi) no longer build from source. The
+  Homebrew tap's Linux ARM branch uses it too; the other three release
+  artifacts are unchanged.
+
 ### Changed
 
 - Migrated the crate from Rust edition 2021 to edition 2024 (internal
