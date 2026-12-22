@@ -45,6 +45,13 @@ jobs:
             target: aarch64-apple-darwin
             artifact: prloom-aarch64-apple-darwin
             bin: prloom
+          # Intel binary cross-compiled on the Arm64 runner (issue #28):
+          # avoids the scarce `macos-15-intel` label, which GitHub plans
+          # to retire in Aug 2027; the Darwin target needs no C build.
+          - os: macos-latest # Arm64 runner; cross-compiles the Intel target
+            target: x86_64-apple-darwin
+            artifact: prloom-x86_64-apple-darwin
+            bin: prloom
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -64,6 +71,17 @@ jobs:
         run: |
           target/${{ matrix.target }}/release/${{ matrix.bin }} --version
           file target/${{ matrix.target }}/release/${{ matrix.bin }}
+
+      # Cross-compiled on the Arm64 runner, so the Intel binary cannot be
+      # executed here; prove the architecture instead (issue #28).
+      - name: Verify Intel binary architecture (macOS x86_64)
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: |
+          bin="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          file "$bin"
+          lipo -info "$bin"
+          file "$bin" | grep -q "x86_64"
+          lipo -info "$bin" | grep -q "x86_64"
 
       - name: Package (Unix)
         if: runner.os != 'Windows'

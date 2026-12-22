@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (Raspberry Pi, ARM servers, Asahi) no longer build from source. The
   Homebrew tap's Linux ARM branch uses it too; the other three release
   artifacts are unchanged.
+- Prebuilt Intel macOS release binary (`prloom-x86_64-apple-darwin.tar.gz`,
+  cross-compiled on the Arm64 `macos-latest` runner and verified with
+  `file`/`lipo` in the release workflow), so Intel Mac users no longer
+  build from source. The Homebrew tap's Intel Mac branch uses it too;
+  the other release artifacts are unchanged.
 
 ### Changed
 
