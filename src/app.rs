@@ -363,7 +363,18 @@ pub struct App {
     pub queued_list_offset: Cell<usize>,
     pub show_full_log: bool,
     pub log_filter_pr: Option<u64>,
+    /// Scroll offset (lines from the top, oldest first) into the
+    /// Logs pane. Meaningful when `log_follow` is false; while
+    /// following, draw/clamp pin it to the last page.
     pub log_scroll: usize,
+    /// Logs follow mode (#38): view pinned to the bottom, new
+    /// entries auto-scroll it. Cleared by scrolling up away from
+    /// the bottom; restored by `End`, `p`/`a`, or re-entering Logs.
+    pub log_follow: bool,
+    /// Logs inner height last drawn (draw is the only place that
+    /// knows it); lets keys/clamp compute the last-page offset.
+    /// `Cell` because `draw` takes `&App`.
+    pub log_viewport: Cell<usize>,
     pub settings_selected: usize,
     /// First visible Settings row, persisted like `pr_list_offset`
     /// (#36; latent today — all 6 rows fit the pane).
@@ -466,6 +477,8 @@ impl App {
             show_full_log: false,
             log_filter_pr: None,
             log_scroll: 0,
+            log_follow: true,
+            log_viewport: Cell::new(0),
             settings_selected: 0,
             settings_list_offset: Cell::new(0),
             help: false,
@@ -530,8 +543,20 @@ impl App {
 
     fn push_log(&mut self, level: LogLevel, pr: Option<u64>, message: impl Into<String>) {
         self.logs.push_back(LogEntry::new(level, pr, message));
-        if self.logs.len() > 2000 {
-            self.logs.pop_front();
+        if self.logs.len() > 2000
+            && let Some(evicted) = self.logs.pop_front()
+        {
+            // Keep a frozen Logs window on the same entries when
+            // the cap evicts one that passes the filter (#38):
+            // every filtered index shifts down by one. While
+            // following, draw/clamp re-pin the offset anyway.
+            let matches = self
+                .log_filter_pr
+                .map(|n| evicted.pr == Some(n))
+                .unwrap_or(true);
+            if matches && !self.log_follow {
+                self.log_scroll = self.log_scroll.saturating_sub(1);
+            }
         }
     }
     fn log_info(&mut self, pr: Option<u64>, msg: impl Into<String>) {
@@ -743,12 +768,53 @@ impl App {
     }
 
     /// Number of log entries visible under the current filter (the
-    /// Logs pane pages over these, newest first).
+    /// Logs pane pages over these oldest-first; #38).
     pub fn log_view_len(&self) -> usize {
         self.logs
             .iter()
             .filter(|e| self.log_filter_pr.map(|n| e.pr == Some(n)).unwrap_or(true))
             .count()
+    }
+
+    /// Last-page Logs offset: lines-from-top of the final full page
+    /// (0 when everything fits). Uses the viewport height draw last
+    /// recorded; before the first draw it is 0, which is harmless
+    /// because the run loop draws before handling any key.
+    pub fn log_max_offset(&self) -> usize {
+        self.log_view_len()
+            .saturating_sub(self.log_viewport.get().max(1))
+    }
+
+    /// Set the Logs offset, clamped to the last page; landing on
+    /// the last page (re-)engages follow, anything above it freezes
+    /// the window. When everything fits (max = 0) every target is
+    /// the last page, so follow is preserved instead of being lost
+    /// to a scroll key that could not move the view.
+    fn set_log_offset(&mut self, target: usize) {
+        let max = self.log_max_offset();
+        self.log_scroll = target.min(max);
+        self.log_follow = target >= max;
+    }
+
+    /// Scroll the Logs pane by `delta` lines (negative toward older
+    /// entries, positive toward newer), starting from the effective
+    /// offset: the last page while following, else the stored
+    /// offset clamped to the last page (a stale overshoot after a
+    /// resize therefore still scrolls from the visible bottom page).
+    fn scroll_logs_by(&mut self, delta: i32) {
+        let max = self.log_max_offset();
+        let effective = if self.log_follow {
+            max
+        } else {
+            self.log_scroll.min(max)
+        };
+        let step = delta.unsigned_abs() as usize;
+        let target = if delta < 0 {
+            effective.saturating_sub(step)
+        } else {
+            effective.saturating_add(step)
+        };
+        self.set_log_offset(target);
     }
 
     /// Normalize scroll offsets against current content sizes.
@@ -760,8 +826,12 @@ impl App {
         self.help_scroll = self.help_scroll.min(help_total);
         let detail_total = ui::detail_line_count(self);
         self.detail_scroll = self.detail_scroll.min(detail_total);
-        let log_total = self.log_view_len();
-        self.log_scroll = self.log_scroll.min(log_total);
+        let log_max = self.log_max_offset();
+        if self.log_follow {
+            self.log_scroll = log_max;
+        } else {
+            self.log_scroll = self.log_scroll.min(log_max);
+        }
     }
 
     /// Clamped index into the unified In Progress selection:
@@ -2599,10 +2669,26 @@ impl App {
             KeyCode::Char('q') => self.request_quit(),
             KeyCode::Char('1') => self.tab = Tab::Dashboard,
             KeyCode::Char('2') => self.tab = Tab::InProgress,
-            KeyCode::Char('3') => self.tab = Tab::Logs,
+            KeyCode::Char('3') => {
+                self.tab = Tab::Logs;
+                self.log_follow = true;
+                self.log_scroll = self.log_max_offset();
+            }
             KeyCode::Char('4') => self.tab = Tab::Settings,
-            KeyCode::Tab => self.tab = self.tab.next(),
-            KeyCode::BackTab => self.tab = self.tab.prev(),
+            KeyCode::Tab => {
+                self.tab = self.tab.next();
+                if self.tab == Tab::Logs {
+                    self.log_follow = true;
+                    self.log_scroll = self.log_max_offset();
+                }
+            }
+            KeyCode::BackTab => {
+                self.tab = self.tab.prev();
+                if self.tab == Tab::Logs {
+                    self.log_follow = true;
+                    self.log_scroll = self.log_max_offset();
+                }
+            }
             _ => {}
         }
         if self.help {
@@ -2669,21 +2755,21 @@ impl App {
                 }
             },
             Tab::Logs => match key.code {
-                KeyCode::Up | KeyCode::Char('k') => self.log_scroll += 1,
-                KeyCode::Down | KeyCode::Char('j') => {
-                    self.log_scroll = self.log_scroll.saturating_sub(1)
-                }
-                KeyCode::PageUp => self.log_scroll += PAGE_STEP,
-                KeyCode::PageDown => self.log_scroll = self.log_scroll.saturating_sub(PAGE_STEP),
-                KeyCode::Home => self.log_scroll = 0,
-                KeyCode::End => self.log_scroll = self.log_view_len(),
+                KeyCode::Up | KeyCode::Char('k') => self.scroll_logs_by(-1),
+                KeyCode::Down | KeyCode::Char('j') => self.scroll_logs_by(1),
+                KeyCode::PageUp => self.scroll_logs_by(-(PAGE_STEP as i32)),
+                KeyCode::PageDown => self.scroll_logs_by(PAGE_STEP as i32),
+                KeyCode::Home => self.set_log_offset(0),
+                KeyCode::End => self.set_log_offset(self.log_max_offset()),
                 KeyCode::Char('p') => {
                     self.log_filter_pr = self.selected_pr().map(|p| p.number);
-                    self.log_scroll = 0;
+                    self.log_follow = true;
+                    self.log_scroll = self.log_max_offset();
                 }
                 KeyCode::Char('a') => {
                     self.log_filter_pr = None;
-                    self.log_scroll = 0;
+                    self.log_follow = true;
+                    self.log_scroll = self.log_max_offset();
                 }
                 _ => {
                     if let KeyCode::Char(c) = key.code {
@@ -3927,6 +4013,121 @@ mod tests {
         assert!(!app.help, "Esc closes help");
     }
 
+    #[tokio::test]
+    async fn logs_scroll_keys_follow_standard_mapping() {
+        let (mut app, _dir) = test_app();
+        app.tab = Tab::Logs;
+        app.log_viewport.set(10);
+        for i in 0..30 {
+            app.logs.push_back(LogEntry::new(
+                LogLevel::Info,
+                (i % 3 == 0).then_some(42),
+                format!("entry-{i}"),
+            ));
+        }
+        assert!(app.log_follow, "logs start following (#38)");
+        assert_eq!(app.log_max_offset(), 20);
+
+        // Down while following stays pinned to the bottom.
+        press_key(&mut app, KeyCode::Down).await;
+        assert!(app.log_follow);
+        assert_eq!(app.log_scroll, 20);
+
+        // Up/k decrease toward older entries and freeze follow.
+        press_key(&mut app, KeyCode::Up).await;
+        assert!(!app.log_follow);
+        assert_eq!(app.log_scroll, 19);
+        press_key(&mut app, KeyCode::Char('k')).await;
+        assert_eq!(app.log_scroll, 18);
+
+        // Down/j increase toward newer entries; reaching the bottom
+        // re-engages follow.
+        press_key(&mut app, KeyCode::Down).await;
+        assert_eq!(app.log_scroll, 19);
+        assert!(!app.log_follow);
+        press_key(&mut app, KeyCode::Char('j')).await;
+        assert_eq!(app.log_scroll, 20);
+        assert!(app.log_follow);
+
+        // PgUp/PgDn page by PAGE_STEP in the standard directions.
+        press_key(&mut app, KeyCode::PageUp).await;
+        assert!(!app.log_follow);
+        assert_eq!(app.log_scroll, 20 - PAGE_STEP);
+        press_key(&mut app, KeyCode::PageDown).await;
+        assert_eq!(app.log_scroll, 20);
+        assert!(app.log_follow);
+
+        // Home = oldest (top), End = newest (bottom, following).
+        press_key(&mut app, KeyCode::Home).await;
+        assert_eq!(app.log_scroll, 0);
+        assert!(!app.log_follow);
+        press_key(&mut app, KeyCode::End).await;
+        assert_eq!(app.log_scroll, 20);
+        assert!(app.log_follow);
+
+        // p/a reset to follow under the new filter.
+        app.prs = vec![crate::domain::test_support::base_pr()];
+        press_key(&mut app, KeyCode::Home).await;
+        press_key(&mut app, KeyCode::Char('p')).await;
+        assert_eq!(app.log_filter_pr, Some(42));
+        assert!(app.log_follow);
+        assert_eq!(app.log_scroll, app.log_max_offset());
+        press_key(&mut app, KeyCode::Char('a')).await;
+        assert_eq!(app.log_filter_pr, None);
+        assert!(app.log_follow);
+        assert_eq!(app.log_scroll, 20);
+
+        // Re-entering the Logs tab re-pins to the bottom.
+        press_key(&mut app, KeyCode::Home).await;
+        assert!(!app.log_follow);
+        press_key(&mut app, KeyCode::Char('1')).await;
+        press_key(&mut app, KeyCode::Char('3')).await;
+        assert_eq!(app.tab, Tab::Logs);
+        assert!(app.log_follow);
+        assert_eq!(app.log_scroll, 20);
+
+        // A stale overshoot (resize before the tick clamp) scrolls
+        // from the visible bottom page, not from the stored value.
+        app.log_scroll = 500;
+        press_key(&mut app, KeyCode::Up).await;
+        assert!(!app.log_follow);
+        assert_eq!(app.log_scroll, 19);
+
+        // Everything fits (max = 0): scroll keys cannot move the
+        // view, so they must not silently drop follow mode.
+        app.log_viewport.set(100);
+        assert_eq!(app.log_max_offset(), 0);
+        press_key(&mut app, KeyCode::Home).await;
+        assert!(app.log_follow);
+        assert_eq!(app.log_scroll, 0);
+        press_key(&mut app, KeyCode::Up).await;
+        assert!(app.log_follow);
+        press_key(&mut app, KeyCode::PageUp).await;
+        assert!(app.log_follow);
+    }
+
+    #[test]
+    fn log_cap_eviction_keeps_frozen_window_on_same_entries() {
+        let (mut app, _dir) = test_app();
+        for i in 0..2000 {
+            app.push_log(LogLevel::Info, None, format!("entry-{i}"));
+        }
+        app.log_follow = false;
+        app.log_scroll = 5;
+        app.push_log(LogLevel::Info, None, "entry-2000");
+        assert_eq!(app.logs.len(), 2000);
+        assert_eq!(app.log_scroll, 4, "eviction shifts indices down by one");
+        assert_eq!(
+            app.logs[4].message, "entry-5",
+            "frozen window top stays on the same entry"
+        );
+
+        // Evicting an entry the filter excludes does not shift it.
+        app.log_filter_pr = Some(42);
+        app.push_log(LogLevel::Info, None, "entry-2001");
+        assert_eq!(app.log_scroll, 4);
+    }
+
     #[test]
     fn clamp_scrolls_normalizes_end_sentinels() {
         let (mut app, _dir) = test_app();
@@ -3944,6 +4145,30 @@ mod tests {
         assert!(app.help_scroll < 1_000, "clamped, not sentinel-sized");
         assert_eq!(app.detail_scroll, detail_total);
         assert_eq!(app.log_scroll, 0, "no logs -> scroll clamps to 0");
+
+        // Logs (#38): clamp is to the last full page, not the full
+        // filtered length; following pins to that page even when the
+        // stored offset overshoots (appends keep advancing it).
+        app.log_viewport.set(10);
+        for i in 0..30 {
+            app.logs
+                .push_back(LogEntry::new(LogLevel::Info, None, format!("entry-{i}")));
+        }
+        app.log_follow = true;
+        app.log_scroll = 500;
+        app.clamp_scrolls();
+        assert_eq!(app.log_scroll, 20, "following pins to the last page");
+        app.log_follow = false;
+        app.log_scroll = 500;
+        app.clamp_scrolls();
+        assert_eq!(app.log_scroll, 20, "frozen overshoot clamps to last page");
+        app.log_scroll = 5;
+        app.clamp_scrolls();
+        assert_eq!(app.log_scroll, 5, "frozen in-page offset is preserved");
+        app.logs.clear();
+        app.log_scroll = 5;
+        app.clamp_scrolls();
+        assert_eq!(app.log_scroll, 0, "empty filtered view clamps to 0");
     }
 
     #[tokio::test]

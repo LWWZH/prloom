@@ -308,7 +308,7 @@ Four tabs — press `1`–`4`, or `Tab` / `Shift+Tab` to cycle:
 |---|---|
 | **Dashboard** (`1`) | Your open PRs, actionable ones first — filter chips, `/` search, and expandable Details |
 | **In Progress** (`2`) | Running and queued workers (round, source, stage, duration, latest output) plus the Worktrees pane |
-| **Logs** (`3`) | Newest-first in-app event log, filterable to the selected PR |
+| **Logs** (`3`) | Chronological in-app event log (pinned to the newest entries), filterable to the selected PR |
 | **Settings** (`4`) | Adjustable settings (saved immediately) plus read-only repository, dependency, and data-path status |
 
 ### Global keys
@@ -415,9 +415,13 @@ registered-but-missing.
 
 ### Logs keys
 
-`↑↓` / `j` / `k` scroll (`PgUp` / `PgDn` page; offset 0 is newest, so
-`Home` = newest and `End` = oldest). `p` filters the log to the
-selected PR; `a` shows all entries again.
+Entries print chronologically (oldest at the top, newest at the
+bottom). Entering the tab (and after `p`/`a`) pins the view to the
+bottom and follows new entries as they are logged; scrolling up
+freezes the visible window. `↑↓` / `j` / `k` scroll toward older /
+newer entries (`PgUp` / `PgDn` page; `Home` = oldest, `End` =
+newest and resumes following). `p` filters the log to the selected
+PR; `a` shows all entries again.
 
 ### Settings keys
 

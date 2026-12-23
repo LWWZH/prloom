@@ -1712,15 +1712,18 @@ fn draw_logs(frame: &mut Frame, app: &App, area: Rect) {
     let current: Vec<&crate::logging::event::LogEntry> = app
         .logs
         .iter()
-        .rev()
         .filter(|e| app.log_filter_pr.map(|n| e.pr == Some(n)).unwrap_or(true))
         .collect();
     let height = area.height.saturating_sub(2) as usize;
+    // Record the pane height so keys/clamp can compute the last-page
+    // offset (#38); App::log_max_offset mirrors this computation.
+    app.log_viewport.set(height);
     let total = current.len();
-    let start = if total == 0 {
-        0
+    let max_offset = total.saturating_sub(height.max(1));
+    let start = if app.log_follow {
+        max_offset
     } else {
-        app.log_scroll.min(total - 1)
+        app.log_scroll.min(max_offset)
     };
     let width = (area.width as usize).saturating_sub(2);
     let dim = Style::default().fg(Color::DarkGray);
@@ -1767,20 +1770,27 @@ fn draw_logs(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         format!("{}/{total}", start + 1)
     };
-    let follow = if start == 0 {
-        " · ↓ newest"
+    let follow = if app.log_follow {
+        " · ↓ newest (following)"
     } else {
-        " · ↑↓ PgUp/Dn · Home = newest"
+        " · ↑↓ PgUp/Dn · End = newest"
     };
     let prob = if problems > 0 {
         format!(" · ⚠{problems}")
     } else {
         String::new()
     };
+    // Drop the trailing p/a hint when the measured title would
+    // overflow the pane (80 cols + warning count / PR filter), so
+    // ratatui clips the hint wholesale instead of mid-segment.
+    let title = format!(" Logs ({pos}{follow}{prob}, filter: {filter}) — p: selected PR · a: all ");
+    let title = if text_width(&title) > (area.width as usize).saturating_sub(2) {
+        format!(" Logs ({pos}{follow}{prob}, filter: {filter}) ")
+    } else {
+        title
+    };
     frame.render_stateful_widget(
-        List::new(items).block(styled_block(&format!(
-            " Logs ({pos}{follow}{prob}, filter: {filter}) — p: selected PR · a: all "
-        ))),
+        List::new(items).block(styled_block(&title)),
         area,
         &mut ListState::default(),
     );
@@ -2014,7 +2024,7 @@ Dashboard: ↑↓/j/k select · PgUp/Dn page · Home/End first/last · Enter det
 In Progress: ↑↓ select running workers then queued PRs · PgUp/Dn page · x cancel selected (queued: that PR only, no round counted; running: counted, same-signature auto suppressed)
            Enter toggles compact/full worker output (always shows the latest lines).
            The Worktrees pane lists all Prloom worktrees: running / deleting / orphan / missing.
-Logs: ↑↓ scroll · PgUp/Dn page · Home newest · End oldest · p filter to selected PR · a show all (A still toggles auto-resolve)
+Logs: ↑↓ scroll · PgUp/Dn page · Home oldest · End newest (view pinned to bottom, follows new entries; scrolling up freezes it) · p filter to selected PR · a show all (A still toggles auto-resolve)
 Global: r resolve selected PR · A toggle auto-resolve (both work on every tab) · ?/Esc help (↑↓/PgUp/Dn scroll it) · C cleanup · q quit
 Status bar (under the tabs) confirms every action: AUTO ON↔OFF transitions, queued/refused
            resolves, and keys pressed while not ready. Info fades after ~10s; ⚠ warnings stick.
@@ -2673,6 +2683,18 @@ mod tests {
         assert!(
             !HELP_TEXT.contains("1..8"),
             "HELP_TEXT must not claim numeric filter-chip keys (#21):\n{HELP_TEXT}"
+        );
+        assert!(
+            HELP_TEXT.contains("Home oldest"),
+            "HELP_TEXT must document the Logs Home key (#38):\n{HELP_TEXT}"
+        );
+        assert!(
+            HELP_TEXT.contains("End newest"),
+            "HELP_TEXT must document the Logs End key (#38):\n{HELP_TEXT}"
+        );
+        assert!(
+            !HELP_TEXT.contains("Home newest") && !HELP_TEXT.contains("End oldest"),
+            "HELP_TEXT must not keep the inverted Logs keys (#38):\n{HELP_TEXT}"
         );
     }
 
@@ -3832,6 +3854,106 @@ mod tests {
         assert!(
             full.contains("output-line-53"),
             "full-log pane must show more tail lines:\n{full}"
+        );
+    }
+
+    #[test]
+    fn logs_print_chronologically_pinned_to_bottom() {
+        // #38: oldest at the top, newest on the last visible row
+        // while following; scrolling up freezes the window.
+        let mut app = App::new(PathBuf::from("."));
+        app.tab = Tab::Logs;
+        for i in 0..100 {
+            app.logs.push_back(crate::logging::event::LogEntry::new(
+                // One warning makes the title overflow 80 cols, so
+                // the p/a hint is dropped wholesale (see below).
+                if i == 99 {
+                    LogLevel::Warn
+                } else {
+                    LogLevel::Info
+                },
+                None,
+                format!("entry-{i:03}"),
+            ));
+        }
+        let visible = |frame: &str, upto: usize| -> Vec<usize> {
+            (0..upto)
+                .filter(|i| frame.contains(&format!("entry-{i:03}")))
+                .collect()
+        };
+
+        assert!(app.log_follow, "logs start following");
+        let frame = rendered_frame(&app, 80, 24);
+        assert!(
+            frame.contains("following"),
+            "title says following:\n{frame}"
+        );
+        assert!(
+            !frame.contains("selected PR"),
+            "overflowing title drops the p/a hint wholesale:\n{frame}"
+        );
+        let seen = visible(&frame, 100);
+        assert!(
+            !seen.contains(&0),
+            "oldest out of view while following:\n{frame}"
+        );
+        assert_eq!(*seen.last().unwrap(), 99, "newest entry visible:\n{frame}");
+        // Chronological top-to-bottom.
+        let pos = |i: usize| frame.find(&format!("entry-{i:03}")).unwrap();
+        let first = *seen.first().unwrap();
+        assert!(pos(first) < pos(first + 1) && pos(first + 1) < pos(99));
+
+        // Appending while following advances the window by one.
+        app.logs.push_back(crate::logging::event::LogEntry::new(
+            LogLevel::Info,
+            None,
+            "entry-100",
+        ));
+        let frame = rendered_frame(&app, 80, 24);
+        let after = visible(&frame, 101);
+        assert_eq!(
+            *after.first().unwrap(),
+            first + 1,
+            "window advanced:\n{frame}"
+        );
+        assert_eq!(*after.last().unwrap(), 100);
+
+        // Home (frozen at top): oldest first, appends do not shift it.
+        app.log_follow = false;
+        app.log_scroll = 0;
+        let frame = rendered_frame(&app, 80, 24);
+        let frozen = visible(&frame, 101);
+        assert_eq!(
+            frozen.first(),
+            Some(&0),
+            "Home shows oldest first:\n{frame}"
+        );
+        assert!(
+            frame.contains("End = newest"),
+            "frozen title offers End back to newest:\n{frame}"
+        );
+        app.logs.push_back(crate::logging::event::LogEntry::new(
+            LogLevel::Info,
+            None,
+            "entry-101",
+        ));
+        let frame2 = rendered_frame(&app, 80, 24);
+        assert_eq!(
+            visible(&frame2, 102),
+            frozen,
+            "append while frozen must not change the window:\n{frame2}"
+        );
+
+        // Tiny size: following still ends on the newest entry.
+        app.log_follow = true;
+        let tiny = rendered_frame(&app, 40, 10);
+        assert!(
+            tiny.contains("entry-101"),
+            "tiny following shows newest:\n{tiny}"
+        );
+        assert!(
+            !tiny.contains("entry-000"),
+            "tiny following hides oldest:\n{tiny}"
         );
     }
 

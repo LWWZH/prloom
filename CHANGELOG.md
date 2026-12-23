@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Logs tab now prints chronologically (oldest at the top, newest at
+  the bottom) pinned to the bottom: entering the tab and `p`/`a`
+  filter changes follow new entries, scrolling up freezes the
+  visible window instead of drifting, and `↑`/`↓`/`PgUp`/`PgDn`/
+  `Home`/`End` follow the same convention as Help and Details
+  (`Home` = oldest, `End` = newest) (#38).
+
 ### Added
 
 - `Unusual CI` Dashboard filter chip (`t`, #35): PRs with a current-head

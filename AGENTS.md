@@ -283,14 +283,20 @@ schema/rust-version notes); process details in `CONTRIBUTING.md`.
   in sync. Scrolling: `PAGE_STEP=10` is a constant; `End` sentinels differ per pane
   (10_000 help/details, `usize::MAX` In Progress — normalized by the tick's inline
   worker-selection clamp and by `selection_index()`, *not* by `clamp_scrolls()`, which only
-  covers help/detail/log scroll, while Logs `End` sets `log_view_len()` directly) and the
+  covers help/detail/log scroll, while Logs uses a `log_follow` bool instead — no sentinel:
+  `End`/re-entering Logs/`p`/`a` set it and `clamp_scrolls` pins `log_scroll` to
+  `log_max_offset()` while it holds) and the
   tick's `clamp_scrolls()` and draw's `max_offset` normalize the help/detail/log ones — keep
   `help_total_lines()`/`detail_line_count()` in sync with draw, pre-wrap Help via
   `wrap_to_lines` (ratatui Paragraph wrap+scroll strands the last lines), and reset
   `detail_scroll` in the keyboard selection/search/filter handlers — note a refresh that
   clamps the effective selection does *not* reset it (the tick only caps it to the new
   total). Dashboard paging scrolls expanded
-  Details instead of selection; Logs offset 0 = newest (Up *increases* it). Worker tail is
+  Details instead of selection; Logs prints chronologically (offset = lines from top,
+  oldest first) pinned to the bottom while `log_follow` holds — scrolling up freezes the
+  window, `End` resumes following; draw records the pane height in the `log_viewport`
+  `Cell` (like `pr_list_offset`) so keys/clamp can compute `log_max_offset()` without
+  draw-time IO. Worker tail is
   newest-last, capped at 60 — render from the end. Expanded Details carries three
   keyboard-only button lines (`[ Open PR #N in browser (o) ]` for the selected PR;
   `[ Update with <base> (u) ]` naming its `base_ref`, shown for every PR when
