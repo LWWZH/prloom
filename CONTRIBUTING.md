@@ -97,15 +97,16 @@ Run the same commands locally before opening a PR.
 ## Cutting a release
 
 Release automation lives in `.github/workflows/release.yml`: pushing a
-`vX.Y.Z` tag builds the four platform archives, generates `checksums.txt`
+`vX.Y.Z` tag builds the five platform archives, generates `checksums.txt`
 (SHA-256 per asset — the source of truth for the package manifests below),
 and publishes the GitHub Release with conventional-commit notes.
 
 1. Bump `version` in `Cargo.toml` to `X.Y.Z` (the tag must match it) and
    run the usual checks (`cargo fmt --check`, clippy, `cargo test --locked`).
 2. Tag `vX.Y.Z` and push it; wait for the Release workflow to publish.
-3. Verify the Release page lists the four archives **and** `checksums.txt`
-   (including the `prloom-aarch64-unknown-linux-gnu.tar.gz` line).
+3. Verify the Release page lists the five archives **and** `checksums.txt`
+   (including the `prloom-aarch64-unknown-linux-gnu.tar.gz` and
+   `prloom-x86_64-apple-darwin.tar.gz` lines).
 4. **`cargo publish --locked`** (manual on purpose — no standing token in
    CI). Verify with `cargo search prloom`.
 5. Package manifests — each updates from the Release, independently:

@@ -90,6 +90,7 @@ extract it (each archive contains a folder with the binary plus
 | Linux (ARM64) | `prloom-aarch64-unknown-linux-gnu.tar.gz` |
 | Windows (x86_64) | `prloom-x86_64-pc-windows-msvc.zip` |
 | macOS (Apple Silicon) | `prloom-aarch64-apple-darwin.tar.gz` |
+| macOS (Intel) | `prloom-x86_64-apple-darwin.tar.gz` |
 
 Run it from inside any cloned GitHub repository, or from anywhere with
 `prloom --cwd /path/to/repo`.
@@ -110,8 +111,7 @@ scoop install prloom/prloom
 ```
 
 On macOS and Linux, the [Homebrew](https://brew.sh) tap provides the same
-release binaries, including for Linux ARM64 (Intel Macs are the one
-platform still building from source):
+release binaries, including for Linux ARM64 and Intel Macs:
 
 ```bash
 brew tap LWWZH/prloom https://github.com/LWWZH/homebrew-tap
