@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-23
+
 ### Fixed
 
 - Logs tab now prints chronologically (oldest at the top, newest at
@@ -15,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   visible window instead of drifting, and `↑`/`↓`/`PgUp`/`PgDn`/
   `Home`/`End` follow the same convention as Help and Details
   (`Home` = oldest, `End` = newest) (#38).
+- Dashboard PR list and the In Progress running/queued panes keep
+  their viewport stable while the cursor moves inside the visible
+  rows, instead of the list jumping on every cursor move; the
+  viewport only scrolls when the cursor moves outside it. Filter
+  and search changes still reset the view to the top (#36).
 
 ### Added
 
@@ -23,6 +30,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unknown/missing conclusion or status), grouped after CI Failed. Display-only
   like the other chips; overlaps Waiting and never feeds dispatch or the
   Needs Attention count.
+- Release checksums: each GitHub Release now publishes
+  `checksums.txt` (one SHA-256 per archive) — the single source of
+  truth for the Scoop, Homebrew, and Winget package manifests — and
+  a Winget workflow auto-opens upstream new-version PRs against
+  `microsoft/winget-pkgs` (skipped gracefully when no token is
+  configured).
 - One-liner install scripts (`scripts/install.sh` for Linux/macOS,
   `scripts/install.ps1` for Windows): download the latest release archive
   for the current OS/architecture, verify its SHA-256 against the
@@ -180,6 +193,7 @@ First public release.
 - Split, batched GitHub GraphQL polling resilient to gateway flakes;
   degraded rows are display-only and never dispatched.
 
-[Unreleased]: https://github.com/LWWZH/prloom/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/LWWZH/prloom/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/LWWZH/prloom/releases/tag/v0.1.2
 [0.1.1]: https://github.com/LWWZH/prloom/releases/tag/v0.1.1
 [0.1.0]: https://github.com/LWWZH/prloom/releases/tag/v0.1.0
