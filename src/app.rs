@@ -12,6 +12,7 @@ use crate::worker::manager::{QueuedDispatch, WorkerInfo, WorkerStatus};
 use chrono::{DateTime, Utc};
 use crossterm::event::{Event as CrosstermEvent, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::CrosstermBackend};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -341,6 +342,10 @@ pub struct App {
     /// `status_message = …` assignments be stamped on first sight.
     status_stamped_for: Option<String>,
     pub selected: usize,
+    /// First visible Dashboard list row, persisted across frames so
+    /// Ratatui keeps the viewport stable while the cursor moves
+    /// inside it (#36). `Cell` because `draw` takes `&App`.
+    pub pr_list_offset: Cell<usize>,
     pub active_filter: Filter,
     pub search: String,
     pub search_active: bool,
@@ -350,10 +355,19 @@ pub struct App {
     /// Unified In Progress selection index: running workers first,
     /// then queued entries (see `selection_index`).
     pub worker_selected: usize,
+    /// First visible rows of the running/queued In Progress panes,
+    /// persisted across frames like `pr_list_offset` (#36). Separate
+    /// cells: only one pane holds the selection at a time, and the
+    /// other must keep its viewport when selection returns.
+    pub running_list_offset: Cell<usize>,
+    pub queued_list_offset: Cell<usize>,
     pub show_full_log: bool,
     pub log_filter_pr: Option<u64>,
     pub log_scroll: usize,
     pub settings_selected: usize,
+    /// First visible Settings row, persisted like `pr_list_offset`
+    /// (#36; latent today — all 6 rows fit the pane).
+    pub settings_list_offset: Cell<usize>,
     pub help: bool,
     /// Scroll offset (lines) into the help modal text.
     pub help_scroll: usize,
@@ -440,16 +454,20 @@ impl App {
             status_set_at: None,
             status_stamped_for: None,
             selected: 0,
+            pr_list_offset: Cell::new(0),
             active_filter: Filter::AllPRs,
             search: String::new(),
             search_active: false,
             detail_expanded: false,
             detail_scroll: 0,
             worker_selected: 0,
+            running_list_offset: Cell::new(0),
+            queued_list_offset: Cell::new(0),
             show_full_log: false,
             log_filter_pr: None,
             log_scroll: 0,
             settings_selected: 0,
+            settings_list_offset: Cell::new(0),
             help: false,
             help_scroll: 0,
             viewport_width: 80,
@@ -2511,11 +2529,13 @@ impl App {
                 KeyCode::Backspace => {
                     self.search.pop();
                     self.selected = 0;
+                    self.pr_list_offset.set(0);
                     self.detail_scroll = 0;
                 }
                 KeyCode::Char(c) => {
                     self.search.push(c);
                     self.selected = 0;
+                    self.pr_list_offset.set(0);
                     self.detail_scroll = 0;
                 }
                 _ => {}
@@ -2734,6 +2754,7 @@ impl App {
                     self.detail_scroll = 0;
                 } else {
                     self.selected = 0;
+                    self.pr_list_offset.set(0);
                     self.detail_scroll = 0;
                 }
             }
@@ -2773,6 +2794,7 @@ impl App {
             KeyCode::Char(' ') => {
                 self.active_filter = Filter::AllPRs;
                 self.selected = 0;
+                self.pr_list_offset.set(0);
                 self.detail_scroll = 0;
             }
             KeyCode::Char(c) => {
@@ -2794,6 +2816,7 @@ impl App {
                         f
                     };
                     self.selected = 0;
+                    self.pr_list_offset.set(0);
                     self.detail_scroll = 0;
                 } else {
                     self.set_status(format!(

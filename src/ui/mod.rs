@@ -730,7 +730,17 @@ fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
     for pr in &filtered {
         items.push(ListItem::new(pr_row(app, pr, width)));
     }
-    let mut state = ListState::default();
+    let list_area = chunks[1];
+    let list_viewport = list_area.height.saturating_sub(2) as usize;
+    // Seed with last frame's offset so Ratatui's ensure-visible logic
+    // keeps the viewport stable while the cursor moves inside it
+    // (#36). Clamp to a full last page so a shrunken list cannot
+    // strand the view on a mostly blank pane.
+    let start = app
+        .pr_list_offset
+        .get()
+        .min(items.len().saturating_sub(list_viewport.max(1)));
+    let mut state = ListState::default().with_offset(start);
     if !filtered.is_empty() {
         state.select(Some(app.selected.min(filtered.len() - 1)));
     }
@@ -746,10 +756,9 @@ fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
                 .bg(Color::DarkGray)
                 .add_modifier(Modifier::BOLD),
         );
-    let list_area = chunks[1];
     frame.render_stateful_widget(list, list_area, &mut state);
     let list_offset = state.offset();
-    let list_viewport = list_area.height.saturating_sub(2) as usize;
+    app.pr_list_offset.set(list_offset);
     draw_scrollbar(frame, list_area, filtered.len(), list_offset, list_viewport);
 
     let detail_inner_w = (chunks[2].width as usize).saturating_sub(2);
@@ -1483,7 +1492,12 @@ fn draw_in_progress(frame: &mut Frame, app: &App, area: Rect) {
         }
         items.push(ListItem::new(Line::from(spans)));
     }
-    let mut state = ListState::default();
+    let running_viewport = chunks[0].height.saturating_sub(2) as usize;
+    let mut state = ListState::default().with_offset(
+        app.running_list_offset
+            .get()
+            .min(items.len().saturating_sub(running_viewport.max(1))),
+    );
     if let Some(sel) = app.selection_index()
         && sel < running.len()
     {
@@ -1507,12 +1521,13 @@ fn draw_in_progress(frame: &mut Frame, app: &App, area: Rect) {
         chunks[0],
         &mut state,
     );
+    app.running_list_offset.set(state.offset());
     draw_scrollbar(
         frame,
         chunks[0],
         running.len(),
         state.offset(),
-        chunks[0].height.saturating_sub(2) as usize,
+        running_viewport,
     );
 
     let mut qitems: Vec<ListItem> = Vec::new();
@@ -1535,7 +1550,12 @@ fn draw_in_progress(frame: &mut Frame, app: &App, area: Rect) {
             qwidth,
         )));
     }
-    let mut qstate = ListState::default();
+    let queued_viewport = chunks[1].height.saturating_sub(2) as usize;
+    let mut qstate = ListState::default().with_offset(
+        app.queued_list_offset
+            .get()
+            .min(qitems.len().saturating_sub(queued_viewport.max(1))),
+    );
     if let Some(sel) = app.selection_index()
         && sel >= running.len()
     {
@@ -1557,12 +1577,13 @@ fn draw_in_progress(frame: &mut Frame, app: &App, area: Rect) {
         chunks[1],
         &mut qstate,
     );
+    app.queued_list_offset.set(qstate.offset());
     draw_scrollbar(
         frame,
         chunks[1],
         app.queue.len(),
         qstate.offset(),
-        chunks[1].height.saturating_sub(2) as usize,
+        queued_viewport,
     );
 
     draw_worktrees(frame, app, chunks[2]);
@@ -1830,7 +1851,12 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(8), Constraint::Min(4)])
         .split(area);
-    let mut state = ListState::default();
+    let settings_viewport = chunks[0].height.saturating_sub(2) as usize;
+    let mut state = ListState::default().with_offset(
+        app.settings_list_offset
+            .get()
+            .min(items.len().saturating_sub(settings_viewport.max(1))),
+    );
     state.select(Some(app.settings_selected));
     frame.render_stateful_widget(
         List::new(items)
@@ -1846,6 +1872,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
         chunks[0],
         &mut state,
     );
+    app.settings_list_offset.set(state.offset());
 
     let repo = app.repo.as_ref();
     let inner_w = (chunks[1].width as usize).saturating_sub(2);
@@ -2208,6 +2235,176 @@ mod tests {
             frame.contains("PR #7 queued via"),
             "output tail shows the queued placeholder:\n{frame}"
         );
+    }
+
+    /// PR numbers visible in the Dashboard list pane, in row order.
+    /// The list sits above the Details block, so stop at its title
+    /// line (the Details pane repeats the selected PR's number).
+    fn visible_dashboard_prs(frame: &str) -> Vec<u64> {
+        frame
+            .lines()
+            .take_while(|line| !line.contains(" Details"))
+            .filter_map(|line| {
+                line.split_whitespace().find_map(|token| {
+                    token
+                        .strip_prefix('#')
+                        .and_then(|digits| digits.parse::<u64>().ok())
+                })
+            })
+            .collect()
+    }
+
+    /// PR numbers visible in the queued-workers pane, in row order.
+    /// Queue rows carry a distinctive suffix (wide frames only, so
+    /// the suffix is not truncated away).
+    fn visible_queued_prs(frame: &str) -> Vec<u64> {
+        frame
+            .lines()
+            .filter(|line| line.contains("waiting for a free slot"))
+            .filter_map(|line| line.split("PR #").nth(1))
+            .filter_map(|rest| {
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                digits.parse::<u64>().ok()
+            })
+            .collect()
+    }
+
+    fn many_pr_app(count: u64) -> App {
+        let mut app = App::new(PathBuf::from("."));
+        app.prs = (0..count)
+            .map(|i| {
+                let mut pr = crate::domain::test_support::base_pr();
+                pr.number = 100 + i;
+                pr.title = format!("Fix thing {}", 100 + i);
+                pr
+            })
+            .collect();
+        app
+    }
+
+    #[test]
+    fn dashboard_list_viewport_stable_when_cursor_moves_inside_it() {
+        let mut app = many_pr_app(30);
+        // Deep selection: viewport shows the last page.
+        app.selected = 29;
+        let frame = rendered_frame(&app, 80, 24);
+        let visible = visible_dashboard_prs(&frame);
+        assert!(
+            visible.len() >= 4,
+            "need several visible rows to test hysteresis, got {visible:?}:\n{frame}"
+        );
+        assert_eq!(*visible.last().unwrap(), 129, "deep render:\n{frame}");
+        let first_idx = (visible[0] - 100) as usize;
+
+        // Moving up while the cursor stays inside the viewport must
+        // not scroll it (#36: previously pinned to the bottom row).
+        for sel in (first_idx..29).rev() {
+            app.selected = sel;
+            let frame = rendered_frame(&app, 80, 24);
+            assert_eq!(
+                visible_dashboard_prs(&frame),
+                visible,
+                "viewport scrolled with cursor at index {sel}:\n{frame}"
+            );
+        }
+
+        // Crossing the top edge scrolls by exactly one row.
+        app.selected = first_idx - 1;
+        let frame = rendered_frame(&app, 80, 24);
+        let shifted = visible_dashboard_prs(&frame);
+        assert_eq!(shifted.len(), visible.len(), "top-edge render:\n{frame}");
+        assert_eq!(shifted[0], visible[0] - 1, "top-edge render:\n{frame}");
+
+        // Moving down inside the viewport is stable again, and
+        // crossing the bottom edge scrolls by exactly one row.
+        let bottom_idx = (*shifted.last().unwrap() - 100) as usize;
+        for sel in (first_idx - 1)..=bottom_idx {
+            app.selected = sel;
+            let frame = rendered_frame(&app, 80, 24);
+            assert_eq!(
+                visible_dashboard_prs(&frame),
+                shifted,
+                "viewport scrolled with cursor at index {sel}:\n{frame}"
+            );
+        }
+        app.selected = bottom_idx + 1;
+        let frame = rendered_frame(&app, 80, 24);
+        let shifted = visible_dashboard_prs(&frame);
+        assert_eq!(shifted[0], visible[0], "bottom-edge render:\n{frame}");
+        assert_eq!(
+            *shifted.last().unwrap(),
+            100 + bottom_idx as u64 + 1,
+            "bottom-edge render:\n{frame}"
+        );
+    }
+
+    #[test]
+    fn dashboard_list_shrink_near_end_keeps_cursor_visible_on_filled_page() {
+        let mut app = many_pr_app(30);
+        app.selected = 29;
+        let frame = rendered_frame(&app, 80, 24);
+        let viewport = visible_dashboard_prs(&frame).len();
+        assert!(viewport >= 4, "need several visible rows:\n{frame}");
+
+        // List shrinks under a deep selection/offset (e.g. a refresh
+        // drops PRs while the cursor sits near the end).
+        app.prs.truncate(12);
+        for _ in 0..2 {
+            let frame = rendered_frame(&app, 80, 24);
+            let visible = visible_dashboard_prs(&frame);
+            assert_eq!(
+                *visible.last().unwrap(),
+                111,
+                "clamped cursor must stay visible:\n{frame}"
+            );
+            assert_eq!(
+                visible.len(),
+                viewport.min(12),
+                "pane must stay filled, not stranded on a high offset:\n{frame}"
+            );
+            assert_eq!(visible[0], 112 - visible.len() as u64, "render:\n{frame}");
+        }
+    }
+
+    #[test]
+    fn in_progress_queue_viewport_stable_when_cursor_moves_inside_it() {
+        use crate::tracking::engine::DispatchSource;
+        use crate::worker::manager::QueuedDispatch;
+        let mut app = App::new(PathBuf::from("."));
+        app.tab = Tab::InProgress;
+        app.queue = (0..20)
+            .map(|i| QueuedDispatch {
+                pr_number: 200 + i,
+                source: DispatchSource::Auto,
+                enqueued_at: chrono::Utc::now(),
+                categories: "ci".into(),
+            })
+            .collect();
+        // Wide + tall: the queue pane caps at 6 rows (4 visible) and
+        // rows must not truncate before their distinctive suffix.
+        app.worker_selected = 19;
+        let frame = rendered_frame(&app, 160, 50);
+        let visible = visible_queued_prs(&frame);
+        assert!(
+            visible.len() >= 3,
+            "need several visible queue rows, got {visible:?}:\n{frame}"
+        );
+        assert_eq!(*visible.last().unwrap(), 219, "deep render:\n{frame}");
+        let first_idx = (visible[0] - 200) as usize;
+
+        for sel in (first_idx..19).rev() {
+            app.worker_selected = sel;
+            let frame = rendered_frame(&app, 160, 50);
+            assert_eq!(
+                visible_queued_prs(&frame),
+                visible,
+                "queue viewport scrolled with cursor at index {sel}:\n{frame}"
+            );
+        }
+        app.worker_selected = first_idx - 1;
+        let frame = rendered_frame(&app, 160, 50);
+        let shifted = visible_queued_prs(&frame);
+        assert_eq!(shifted[0], visible[0] - 1, "top-edge render:\n{frame}");
     }
 
     #[test]
