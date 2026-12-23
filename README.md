@@ -78,8 +78,22 @@ You need `git`, an authenticated GitHub CLI (`gh auth login`, with the
 `repo` scope), and one worker backend CLI (OpenCode by default) — see
 [Prerequisites](#prerequisites) for the details.
 
-Download the archive for your platform from the
-[latest GitHub Release](https://github.com/LWWZH/prloom/releases/latest),
+The one-liners download the latest release for your OS/architecture,
+verify its SHA-256 checksum against the release's `checksums.txt`, and
+install `prloom` — no `sudo`/admin, no prompts, safe to re-run:
+
+```bash
+# Linux/macOS: installs to ~/.local/bin ($XDG_BIN_HOME, $PRLOOM_PREFIX, or --prefix)
+curl -fsSL https://raw.githubusercontent.com/LWWZH/prloom/main/scripts/install.sh | bash
+```
+
+```powershell
+# Windows: installs to %LOCALAPPDATA%\Programs\Prloom and adds it to your user PATH
+irm https://raw.githubusercontent.com/LWWZH/prloom/main/scripts/install.ps1 | iex
+```
+
+Prefer to inspect first, or no shell pipeline? Download the archive for
+your platform from the [latest GitHub Release](https://github.com/LWWZH/prloom/releases/latest),
 extract it (each archive contains a folder with the binary plus
 `README.md`, `LICENSE`, and `CHANGELOG.md`), and run `prloom`
 (`prloom.exe` on Windows):

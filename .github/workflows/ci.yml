@@ -58,6 +58,40 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+  install_scripts:
+    name: Install scripts lint (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      # Static checks only: the happy/tamper paths are exercised locally
+      # against a fake release (see the #29 PR), and against the real
+      # latest release only once a release publishes checksums.txt.
+      - name: ShellCheck install.sh
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+          shellcheck scripts/install.sh
+
+      - name: Parse install.ps1
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path scripts/install.ps1), [ref]$tokens, [ref]$errors)
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.Message }
+            exit 1
+          }
+
   msrv:
     name: MSRV (1.100) test
     runs-on: ubuntu-latest

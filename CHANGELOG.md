@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- One-liner install scripts (`scripts/install.sh` for Linux/macOS,
+  `scripts/install.ps1` for Windows): download the latest release archive
+  for the current OS/architecture, verify its SHA-256 against the
+  release's `checksums.txt`, and install `prloom` without sudo/admin or
+  prompts (`~/.local/bin` respecting `$XDG_BIN_HOME`/`--prefix` on Unix;
+  `%LOCALAPPDATA%\Programs\Prloom` plus a user-PATH entry on Windows).
+  Re-running overwrites the same version.
 - Prebuilt Linux ARM64 release binary (`prloom-aarch64-unknown-linux-gnu.tar.gz`,
   built on a native ARM64 GitHub runner and smoke-tested with
   `prloom --version` in the release workflow), so ARM Linux users
