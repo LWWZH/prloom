@@ -364,6 +364,7 @@ it never affects dispatch.
 | `n` | Needs Attention |
 | `h` | Changes Requested |
 | `i` | CI Failed |
+| `t` | Unusual CI |
 | `c` | Conflicted |
 | `w` | Waiting |
 | `v` | Ready for Review |
@@ -373,7 +374,15 @@ Two views are worth defining precisely:
 
 - **Waiting** groups PRs still in flight: pending or unusual-terminal
   current-head checks, unknown mergeability, a settling PR, or one in
-  the *Waiting Merge* / *Waiting ReReview* phase. **Changes Requested**
+  the *Waiting Merge* / *Waiting ReReview* phase. **Unusual CI** shows
+  only PRs with a current-head unusual-terminal check (`ACTION_REQUIRED`,
+  `CANCELLED`, `STALE`, or an unknown/missing conclusion or status) —
+  states that need a re-run, an approval, or GitHub-side attention rather
+  than a code fix, so an unusual-terminal check by itself never puts a PR
+  in CI Failed or Needs Attention. The views overlap: an unusual-only PR
+  is also in Waiting, and one with a genuine failure beside an unusual
+  check appears in CI Failed and Unusual CI both.
+  **Changes Requested**
   shows only current-head decisions — an old-SHA decision is carry-over
   (*Waiting ReReview*), not actionable.
 - **Ready for Review** means not a draft, not actionable, and awaiting

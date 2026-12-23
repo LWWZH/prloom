@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Unusual CI` Dashboard filter chip (`t`, #35): PRs with a current-head
+  unusual-terminal check (`ACTION_REQUIRED`, `CANCELLED`, `STALE`, or an
+  unknown/missing conclusion or status), grouped after CI Failed. Display-only
+  like the other chips; overlaps Waiting and never feeds dispatch or the
+  Needs Attention count.
 - One-liner install scripts (`scripts/install.sh` for Linux/macOS,
   `scripts/install.ps1` for Windows): download the latest release archive
   for the current OS/architecture, verify its SHA-256 against the

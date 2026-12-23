@@ -25,6 +25,7 @@ pub enum Filter {
     NeedsAttention,
     ChangesRequested,
     CiFailed,
+    UnusualCi,
     Conflicted,
     Waiting,
     ReadyForReview,
@@ -38,6 +39,7 @@ impl Filter {
             Filter::NeedsAttention => "Needs Attention",
             Filter::ChangesRequested => "Changes Requested",
             Filter::CiFailed => "CI Failed",
+            Filter::UnusualCi => "Unusual CI",
             Filter::Conflicted => "Conflicted",
             Filter::Waiting => "Waiting",
             Filter::ReadyForReview => "Ready for Review",
@@ -634,6 +636,11 @@ impl App {
                         .any(|r| matches!(r, ActionableReason::CiFailure { .. }))
                 })
                 .unwrap_or(false),
+            // Any current-head UnusualTerminal check (#35), via the
+            // domain helper — never re-derived from raw pairs. Drafts
+            // and `details_ok == false` rows are not excluded (matching
+            // CI Failed/Conflicted/Waiting).
+            Filter::UnusualCi => pr.has_unusual_current_checks(),
             Filter::Conflicted => ev
                 .map(|e| {
                     e.reasons
@@ -2773,6 +2780,7 @@ impl App {
                     'n' => Some(Filter::NeedsAttention),
                     'h' => Some(Filter::ChangesRequested),
                     'i' => Some(Filter::CiFailed),
+                    't' => Some(Filter::UnusualCi),
                     'c' => Some(Filter::Conflicted),
                     'w' => Some(Filter::Waiting),
                     'v' => Some(Filter::ReadyForReview),
@@ -3372,6 +3380,115 @@ mod tests {
     }
 
     #[test]
+    fn unusual_ci_filter_matches_current_head_unusual_terminal_only() {
+        use crate::domain::test_support::*;
+        fn pr_with(checks: Vec<Check>) -> PullRequestSnapshot {
+            let mut pr = base_pr();
+            pr.checks = checks;
+            pr
+        }
+        fn unusual(app: &mut App, pr: &PullRequestSnapshot) -> bool {
+            app.trackers.remove(&pr.number);
+            app.evaluations.insert(pr.number, evaluate(pr, "me"));
+            app.filter_matches(Filter::UnusualCi, pr)
+        }
+        let (mut app, _dir) = test_app();
+        // Matches: current-head ACTION_REQUIRED / CANCELLED / STALE,
+        // a completed check with unknown/missing conclusion, and an
+        // unknown status (raw state preserved).
+        for conclusion in [
+            Conclusion::ActionRequired,
+            Conclusion::Cancelled,
+            Conclusion::Stale,
+            Conclusion::Unknown,
+        ] {
+            let pr = pr_with(vec![check(
+                "ci",
+                "aaa111",
+                CheckStatus::Completed,
+                conclusion,
+            )]);
+            assert!(unusual(&mut app, &pr), "{conclusion:?} must match");
+        }
+        let unknown_status = pr_with(vec![check_raw(
+            "ci",
+            "aaa111",
+            CheckStatus::Unknown,
+            Conclusion::Unknown,
+            Some("FUTURE_STATE"),
+        )]);
+        assert!(unusual(&mut app, &unknown_status));
+        // Does not match: passing and failing conclusions.
+        for conclusion in [
+            Conclusion::Success,
+            Conclusion::Skipped,
+            Conclusion::Neutral,
+            Conclusion::Failure,
+            Conclusion::TimedOut,
+            Conclusion::StartupFailure,
+        ] {
+            let pr = pr_with(vec![check(
+                "ci",
+                "aaa111",
+                CheckStatus::Completed,
+                conclusion,
+            )]);
+            assert!(!unusual(&mut app, &pr), "{conclusion:?} must not match");
+        }
+        // Does not match: pending (Pending dominates classification,
+        // even with an unknown conclusion), old-SHA unusual, empty.
+        for status in [CheckStatus::InProgress, CheckStatus::Queued] {
+            let pr = pr_with(vec![check("ci", "aaa111", status, Conclusion::Unknown)]);
+            assert!(!unusual(&mut app, &pr), "{status:?} must not match");
+        }
+        let old_sha = pr_with(vec![check(
+            "ci",
+            "old999",
+            CheckStatus::Completed,
+            Conclusion::Cancelled,
+        )]);
+        assert!(!unusual(&mut app, &old_sha));
+        assert!(!unusual(&mut app, &base_pr()));
+        // Overlaps are intended: failing+unusual is in CI Failed too.
+        let both = pr_with(vec![
+            check("a", "aaa111", CheckStatus::Completed, Conclusion::Failure),
+            check("b", "aaa111", CheckStatus::Completed, Conclusion::Cancelled),
+        ]);
+        app.evaluations.insert(both.number, evaluate(&both, "me"));
+        assert!(app.filter_matches(Filter::UnusualCi, &both));
+        assert!(app.filter_matches(Filter::CiFailed, &both));
+        assert!(app.filter_matches(Filter::NeedsAttention, &both));
+        // Pending+unusual is in Unusual CI and Waiting.
+        let pending = pr_with(vec![
+            check("a", "aaa111", CheckStatus::InProgress, Conclusion::Unknown),
+            check("b", "aaa111", CheckStatus::Completed, Conclusion::Stale),
+        ]);
+        app.evaluations
+            .insert(pending.number, evaluate(&pending, "me"));
+        assert!(app.filter_matches(Filter::UnusualCi, &pending));
+        assert!(app.filter_matches(Filter::Waiting, &pending));
+        // Unusual-only: Waiting, never Needs Attention / CI Failed /
+        // Ready to Merge.
+        let only = pr_with(vec![check(
+            "ci",
+            "aaa111",
+            CheckStatus::Completed,
+            Conclusion::ActionRequired,
+        )]);
+        app.evaluations.insert(only.number, evaluate(&only, "me"));
+        assert!(app.filter_matches(Filter::UnusualCi, &only));
+        assert!(app.filter_matches(Filter::Waiting, &only));
+        assert!(!app.filter_matches(Filter::NeedsAttention, &only));
+        assert!(!app.filter_matches(Filter::CiFailed, &only));
+        assert!(!app.filter_matches(Filter::ReadyToMerge, &only));
+        // Drafts / degraded rows are not excluded.
+        let mut degraded = only.clone();
+        degraded.is_draft = true;
+        degraded.details_ok = false;
+        assert!(unusual(&mut app, &degraded));
+    }
+
+    #[test]
     fn changes_requested_filter_is_current_head_only() {
         use crate::domain::test_support::*;
         let (app, _dir) = test_app();
@@ -3575,6 +3692,7 @@ mod tests {
             ('n', Filter::NeedsAttention),
             ('h', Filter::ChangesRequested),
             ('i', Filter::CiFailed),
+            ('t', Filter::UnusualCi),
             ('c', Filter::Conflicted),
             ('w', Filter::Waiting),
             ('v', Filter::ReadyForReview),
@@ -3601,6 +3719,11 @@ mod tests {
         // Space returns to All PRs from any chip.
         press_key(&mut app, KeyCode::Char('n')).await;
         assert_eq!(app.active_filter, Filter::NeedsAttention);
+        press_key(&mut app, KeyCode::Char(' ')).await;
+        assert_eq!(app.active_filter, Filter::AllPRs);
+        // Space also returns to All PRs from Unusual CI.
+        press_key(&mut app, KeyCode::Char('t')).await;
+        assert_eq!(app.active_filter, Filter::UnusualCi);
         press_key(&mut app, KeyCode::Char(' ')).await;
         assert_eq!(app.active_filter, Filter::AllPRs);
         // Removed Dashboard keys p/d/g: no-action status, filter unchanged.
@@ -3653,6 +3776,10 @@ mod tests {
         assert!(app.search_active);
         press_key(&mut app, KeyCode::Char('n')).await;
         assert_eq!(app.search, "fixn");
+        assert_eq!(app.active_filter, Filter::ReadyToMerge);
+        // `t` (Unusual CI) is likewise query text in search mode.
+        press_key(&mut app, KeyCode::Char('t')).await;
+        assert_eq!(app.search, "fixnt");
         assert_eq!(app.active_filter, Filter::ReadyToMerge);
     }
 

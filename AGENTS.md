@@ -96,8 +96,8 @@ schema/rust-version notes); process details in `CONTRIBUTING.md`.
   unwritable-head included). Never dispatch directly from a reset.
 - **Dashboard filters (#21) are single-select triage views, display-only:**
   `App.active_filter: Filter` (default `AllPRs`, first-class — not an empty set);
-  `Space`/`n`/`h`/`i`/`c`/`w`/`v`/`m` select All/NeedsAttention/ChangesRequested/CiFailed/
-  Conflicted/Waiting/ReadyForReview/ReadyToMerge, re-pressing the active chip (or Space)
+  `Space`/`n`/`h`/`i`/`t`/`c`/`w`/`v`/`m` select All/NeedsAttention/ChangesRequested/CiFailed/
+  UnusualCi/Conflicted/Waiting/ReadyForReview/ReadyToMerge, re-pressing the active chip (or Space)
   returns to AllPRs, and selection resets `selected` + `detail_scroll`. Removed keys
   `p`/`d`/`g` fall through to the no-action status (Logs `p` is a separate handler); search
   composes *after* the filter in `filtered_prs()`, and search-mode letters are query text.
@@ -108,13 +108,16 @@ schema/rust-version notes); process details in `CONTRIBUTING.md`.
   ∨ mergeable UNKNOWN ∨ settling ∨ WaitingMerge/WaitingReReview; ReadyToMerge = non-draft +
   details_ok + Mergeable + all current-head checks passing + non-actionable + decision ∉ {ReviewRequired,
   ChangesRequested} + no carry-over + not settling (WaitingMerge allowed; Approved-or-none
-  counts — approximation, no branch-protection data). Adding/changing a chip touches,
-  together: `Filter` enum + `label()` (`app.rs`), `FILTERS[8]` order + `filter_label()`
+  counts — approximation, no branch-protection data); UnusualCi (#35) = any current-head
+  `UnusualTerminal` check (`has_unusual_current_checks()`; overlaps Waiting, never Needs
+  Attention/CI Failed on its own, drafts/`details_ok` not excluded). Adding/changing a chip touches,
+  together: `Filter` enum + `label()` (`app.rs`), `FILTERS[9]` order + `filter_label()`
   short names (`ui/mod.rs`), the key map in `handle_dashboard_key`, `HELP_TEXT`'s chip line
-  (tests pin `Space/n/h/i/c/w/v/m…` and forbid numeric chip keys), and README. Chip counts
+  (tests pin `Space/n/h/i/t/c/w/v/m…` and forbid numeric chip keys), and README. Chip counts
   are `prs.iter().filter_matches` (listed PRs; ignore search), the narrow short labels are
-  chosen by *measured* `wide_w > width` (~145 cols at 1-digit counts, grows with digits and
-  search text — not a fixed cutoff), and `filters_h` (1 vs 2 rows) feeds dashboard
+  chosen by *measured* `wide_w > width` (~160 cols at 1-digit counts, grows with digits and
+  search text — not a fixed cutoff), and `filters_h` (1 wide, else the packed narrow row
+  count with a 2-row minimum) feeds dashboard
   body/detail heights.
 - `github/client.rs` — all GitHub access via `gh` only (no own auth).
 - `worker/` — `backend.rs` is the argv table (`WorkerBackend::build_args`, `label`/
