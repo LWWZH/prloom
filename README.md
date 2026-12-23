@@ -145,7 +145,7 @@ start Prloom → render the Dashboard immediately
     backend is required), discover the repo (upstream remote, else
     origin), load per-repo state, recover interrupted workers, check
     gh auth
-  → poll gh every 60s (default) for @me's open PRs
+  → poll gh every 180s (default) for @me's open PRs
       (split queries + batched per-PR details; degraded rows are
        display-only and never dispatched)
   → evaluate each PR (pure function, no IO)
@@ -153,7 +153,7 @@ start Prloom → render the Dashboard immediately
       └─ actionable → dispatch gate in tracking::engine
                       (fresh state, writable head, no active worker,
                        episode budget, signature dedup, settlement gate)
-                      → worker queue (concurrency-capped, default 3)
+                      → worker queue (concurrency-capped, default 2)
                       → revalidate with a targeted fresh fetch
                       → isolated git worktree at the PR head SHA
                       → selected backend CLI (opencode by default; claude,
@@ -434,9 +434,9 @@ clamped to sane ranges on load. In tab order:
 | Setting | Default | Range |
 |---|---|---|
 | Auto-resolve workers | OFF | on/off |
-| Worker concurrency | 3 | 1–16 |
+| Worker concurrency | 2 | 1–16 |
 | Automatic round limit | 3 | 0–20 |
-| PR poll interval | 60s | 5–3600s |
+| PR poll interval | 180s | 5–3600s |
 | Settlement timeout | 30m | 1–1440m (warning only) |
 | Worker backend | OpenCode | OpenCode / Claude Code / Codex / Copilot CLI (`←→` cycles; only the selected CLI must be installed and authenticated) |
 

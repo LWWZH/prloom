@@ -1819,7 +1819,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
             "Worker concurrency",
             s.worker_concurrency.to_string(),
             value,
-            "←→ adjust, default 3",
+            "←→ adjust, default 2",
         ),
         row(
             "Automatic round limit",
@@ -1831,7 +1831,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
             "PR poll interval",
             format!("{}s", s.poll_interval_seconds),
             value,
-            "←→ adjust, default 60s",
+            "←→ adjust, default 180s",
         ),
         row(
             "Settlement timeout",

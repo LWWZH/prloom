@@ -24,9 +24,9 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            worker_concurrency: 3,
+            worker_concurrency: 2,
             auto_round_limit: 3,
-            poll_interval_seconds: 60,
+            poll_interval_seconds: 180,
             settlement_timeout_minutes: 30,
             auto_resolve_enabled: false,
             worker_backend: WorkerBackend::OpenCode,
@@ -54,9 +54,9 @@ mod tests {
     #[test]
     fn defaults_match_spec() {
         let s = Settings::default();
-        assert_eq!(s.worker_concurrency, 3);
+        assert_eq!(s.worker_concurrency, 2);
         assert_eq!(s.auto_round_limit, 3);
-        assert_eq!(s.poll_interval_seconds, 60);
+        assert_eq!(s.poll_interval_seconds, 180);
         assert!(!s.auto_resolve_enabled);
         assert_eq!(s.worker_backend, WorkerBackend::OpenCode);
     }

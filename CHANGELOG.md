@@ -35,6 +35,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Default worker concurrency lowered from 3 to 2 and default PR poll
+  interval raised from 60s to 180s (#37), gentler on local resources and
+  the GitHub API gateway. Fresh installs only: existing installations
+  keep the settings saved in their `state.json`.
 - Migrated the crate from Rust edition 2021 to edition 2024 (internal
   only, no behavior change). Edition 2024 requires Rust 1.85+; the
   project's latest-stable floor (1.100) is unchanged. Formatting and
