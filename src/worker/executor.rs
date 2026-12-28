@@ -66,7 +66,6 @@ pub struct WorkerJob {
     pub worktree_path: PathBuf,
     pub log_path: PathBuf,
     pub push_url: String,
-    pub finished_round: u32,
     /// Backend snapshotted from Settings at dispatch time; the
     /// running worker keeps it even if the setting changes.
     pub backend: WorkerBackend,
@@ -106,6 +105,20 @@ fn spawn_prompt(prompt: &str, resolved_program: &Path) -> String {
     } else {
         prompt.to_string()
     }
+}
+
+/// OpenCode job title. Per #42 it carries no round number:
+/// provenance lives in Prloom's logs/state, not in worker-visible
+/// metadata.
+fn job_title(pr_number: u64) -> String {
+    format!("prloom-pr-{pr_number}")
+}
+
+/// Fallback commit message for leftovers Prloom commits itself.
+/// Per #42 no `(round N)` suffix: round provenance is noise in PR
+/// history and already recorded in Prloom's logs/state.
+fn fallback_commit_message(pr_number: u64) -> String {
+    format!("prloom: resolve PR #{pr_number}")
 }
 
 /// Unregister the worktree synchronously; delete its (possibly huge)
@@ -306,22 +319,19 @@ pub async fn run_worker(
         status: WorkerStatus::Starting,
     });
     let prompt = build_prompt(pr_number, &job.evaluation);
-    let title = format!("prloom-pr-{pr_number}-r{}", job.finished_round);
+    let title = job_title(pr_number);
     // Long-lived spawn bypasses `command.rs` by design (AGENTS.md);
     // PATH resolution is shared so `.exe` installs spawn directly
     // and npm `.cmd` shims spawn by explicit path on Windows.
     let resolved = resolve_program(job.backend.program());
     let effective_prompt = spawn_prompt(&prompt, &resolved);
     let mut cmd = Command::new(resolved);
-    cmd.args(
-        job.backend
-            .build_args(&effective_prompt, &title, job.finished_round),
-    )
-    .current_dir(&job.worktree_path)
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
+    cmd.args(job.backend.build_args(&effective_prompt, &title))
+        .current_dir(&job.worktree_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -447,10 +457,7 @@ pub async fn run_worker(
     let mut push_failed = false;
     if !cancelled {
         // Prloom fallback: commit leftovers and push to the PR head ref.
-        let msg = format!(
-            "prloom: resolve PR #{pr_number} (round {})",
-            job.finished_round
-        );
+        let msg = fallback_commit_message(pr_number);
         if let Err(e) = worktree::commit_and_push(
             runner.as_ref(),
             &job.worktree_path,
@@ -526,6 +533,13 @@ mod tests {
         // Direct spawns keep the prompt (and its first line) intact.
         assert_eq!(spawn_prompt(prompt, Path::new("claude.exe")), prompt);
         assert_eq!(spawn_prompt(prompt, Path::new("claude")), prompt);
+    }
+
+    #[test]
+    fn job_title_and_fallback_commit_message_carry_no_round() {
+        // Per #42: exact strings pinned so a round suffix cannot creep back.
+        assert_eq!(job_title(42), "prloom-pr-42");
+        assert_eq!(fallback_commit_message(42), "prloom: resolve PR #42");
     }
 
     #[test]

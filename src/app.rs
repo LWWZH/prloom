@@ -1834,7 +1834,6 @@ impl App {
             worktree_path: worktree_path.clone(),
             log_path: log_path.clone(),
             push_url: purl,
-            finished_round: tracker_round,
             backend,
         };
         let info = WorkerInfo {

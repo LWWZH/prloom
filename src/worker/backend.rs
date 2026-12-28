@@ -3,7 +3,8 @@
 //! tree-kill, fallback commit/push, remote-SHA verdict) is identical
 //! for every backend; only the program and argv differ.
 //!
-//! OpenCode's argv is byte-identical to the historical spawn and
+//! OpenCode's argv is byte-identical to the historical spawn apart
+//! from the job title, which drops its round suffix per #42, and
 //! Claude Code's, Codex's, and Copilot CLI's were finalised in
 //! #9, #10, and #11 respectively (see their `build_args` arms);
 //! the per-backend tests here pin every shape so amendments are
@@ -188,14 +189,14 @@ impl WorkerBackend {
     }
 
     /// Argv (excluding the program) for one worker round. `title`
-    /// is the per-round job title; `round` is the 1-based round
-    /// count, already encoded in `title` for OpenCode.
-    pub fn build_args(&self, prompt: &str, title: &str, round: u32) -> Vec<String> {
-        // `round` is part of the uniform signature for backends that
-        // need it (none today beyond the title encoding for OpenCode).
-        let _ = round;
+    /// is the per-job title (OpenCode only; other backends ignore
+    /// it). Per #42 the title no longer encodes the round number —
+    /// round provenance lives in Prloom's own logs/state, and no
+    /// backend needs the count in its argv.
+    pub fn build_args(&self, prompt: &str, title: &str) -> Vec<String> {
         match self {
-            // Byte-identical to the historical hard-coded spawn.
+            // Byte-identical to the historical hard-coded spawn,
+            // apart from the title (see above).
             WorkerBackend::Unknown | WorkerBackend::OpenCode => vec![
                 "run".into(),
                 "--auto".into(),
@@ -292,8 +293,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn opencode_argv_is_byte_identical_to_historical_spawn() {
-        let args = WorkerBackend::OpenCode.build_args("the prompt", "prloom-pr-7-r2", 2);
+    fn opencode_argv_shape_is_historical_apart_from_title() {
+        let args = WorkerBackend::OpenCode.build_args("the prompt", "prloom-pr-7");
         assert_eq!(
             args,
             vec![
@@ -302,7 +303,7 @@ mod tests {
                 "--format",
                 "json",
                 "--title",
-                "prloom-pr-7-r2",
+                "prloom-pr-7",
                 "the prompt"
             ]
         );
@@ -311,7 +312,7 @@ mod tests {
     #[test]
     fn claude_code_argv_is_final_from_issue_9() {
         let prompt = "Resolve PR #42: CI failures";
-        let args = WorkerBackend::ClaudeCode.build_args(prompt, "prloom-pr-42-r1", 1);
+        let args = WorkerBackend::ClaudeCode.build_args(prompt, "prloom-pr-42");
         assert_eq!(
             args,
             vec![
@@ -331,7 +332,7 @@ mod tests {
     #[test]
     fn codex_argv_is_final_from_issue_10() {
         let prompt = "Resolve PR #42: CI failures";
-        let args = WorkerBackend::Codex.build_args(prompt, "prloom-pr-42-r1", 1);
+        let args = WorkerBackend::Codex.build_args(prompt, "prloom-pr-42");
         assert_eq!(
             args,
             vec![
@@ -366,7 +367,7 @@ mod tests {
     #[test]
     fn copilot_argv_is_final_from_issue_11() {
         let prompt = "Resolve PR #42: CI failures";
-        let args = WorkerBackend::Copilot.build_args(prompt, "prloom-pr-42-r1", 1);
+        let args = WorkerBackend::Copilot.build_args(prompt, "prloom-pr-42");
         assert_eq!(
             args,
             vec![
