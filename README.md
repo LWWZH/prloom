@@ -406,7 +406,7 @@ is missing). The layout adapts to small terminals, including 80×24.
 `↑↓` / `j` / `k` move through the running workers and then the queued
 PRs (`PgUp` / `PgDn` page, `Home` / `End` jump to the first / last
 entry). `Enter` toggles compact/full worker output (the latest lines
-are always shown). `x` (or `c`) cancels the selected entry: cancelling
+are always shown). `x` cancels the selected entry: cancelling
 a queued PR removes just that queue entry and does not count a round;
 cancelling a running worker counts the round and suppresses
 same-signature automatic redispatch. The Worktrees pane lists every

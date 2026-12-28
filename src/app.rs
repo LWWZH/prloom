@@ -180,6 +180,7 @@ fn is_action_key(code: KeyCode) -> bool {
             | KeyCode::Char('f')
             | KeyCode::Char('o')
             | KeyCode::Char('u')
+            | KeyCode::Char('x')
             | KeyCode::F(5)
     )
 }
@@ -2639,14 +2640,15 @@ impl App {
                 | KeyCode::Char('R')
                 | KeyCode::Char('f')
                 | KeyCode::Char('o')
-                | KeyCode::Char('u') => {
+                | KeyCode::Char('u')
+                | KeyCode::Char('x') => {
                     self.set_status("unavailable — repository error (r retry · q quit)");
                 }
                 _ => {}
             }
             return;
         }
-        // `C` (uppercase; lowercase `c` is a filter/cancel key)
+        // `C` (uppercase; lowercase `c` is the Dashboard Conflicted filter)
         // starts a fresh worktree scan for the cleanup modal.
         if key.code == KeyCode::Char('C') {
             if self.repo.is_some() {
@@ -2747,7 +2749,7 @@ impl App {
                 KeyCode::Home => self.worker_selected = 0,
                 KeyCode::End => self.worker_selected = usize::MAX,
                 KeyCode::Enter => self.show_full_log = !self.show_full_log,
-                KeyCode::Char('x') | KeyCode::Char('c') => self.cancel_selected_worker(),
+                KeyCode::Char('x') => self.cancel_selected_worker(),
                 _ => {
                     if let KeyCode::Char(c) = key.code {
                         self.set_status(format!("key `{c}` has no action here — press ? for help"));
@@ -5103,6 +5105,89 @@ mod tests {
             app.status_message.as_deref(),
             Some("cancelled queued PR #7")
         );
+    }
+
+    #[tokio::test]
+    async fn in_progress_c_no_longer_cancels() {
+        let (mut app, _dir) = test_app();
+        app.tab = Tab::InProgress;
+        app.workers
+            .push(test_worker(42, PathBuf::from("/data/worktrees/pr42-x")));
+        app.queue = vec![test_queued(7)];
+        press_key(&mut app, KeyCode::Char('c')).await;
+        let w = &app.workers[0];
+        assert!(!w.cancel.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(w.status, WorkerStatus::Running);
+        assert_eq!(app.queue.len(), 1, "queue entry must survive");
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("key `c` has no action here — press ? for help")
+        );
+    }
+
+    #[tokio::test]
+    async fn x_key_in_guarded_states_sets_status_without_cancelling() {
+        assert!(is_action_key(KeyCode::Char('x')));
+        let (mut app, _dir) = test_app();
+        app.tab = Tab::InProgress;
+        app.workers
+            .push(test_worker(42, PathBuf::from("/data/worktrees/pr42-x")));
+        app.queue = vec![test_queued(7)];
+
+        app.init_in_flight = true;
+        press_key(&mut app, KeyCode::Char('x')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("not ready — still preparing… (q to quit)")
+        );
+
+        app.init_in_flight = false;
+        app.help = true;
+        press_key(&mut app, KeyCode::Char('x')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("help open — press ? to close, then retry")
+        );
+
+        app.help = false;
+        app.shutting_down = true;
+        press_key(&mut app, KeyCode::Char('x')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("shutting down — actions unavailable (q again to force)")
+        );
+
+        app.shutting_down = false;
+        app.fatal_error = Some("no repo".into());
+        press_key(&mut app, KeyCode::Char('x')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("unavailable — repository error (r retry · q quit)"),
+            "fatal-error `x` must come from its explicit list, not is_action_key"
+        );
+
+        let w = &app.workers[0];
+        assert!(!w.cancel.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(w.status, WorkerStatus::Running);
+        assert_eq!(
+            app.queue.len(),
+            1,
+            "guards must answer `x` without cancelling"
+        );
+    }
+
+    #[tokio::test]
+    async fn x_in_search_mode_is_query_text() {
+        let (mut app, _dir) = test_app();
+        app.prs = vec![crate::domain::test_support::base_pr()];
+        app.tab = Tab::InProgress;
+        app.workers
+            .push(test_worker(42, PathBuf::from("/data/worktrees/pr42-x")));
+        app.search_active = true;
+        press_key(&mut app, KeyCode::Char('x')).await;
+        assert_eq!(app.search, "x");
+        let w = &app.workers[0];
+        assert!(!w.cancel.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[tokio::test]

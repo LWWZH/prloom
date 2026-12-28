@@ -71,13 +71,13 @@ schema/rust-version notes); process details in `CONTRIBUTING.md`.
   Backend cycling snapshots into `WorkerJob` at dispatch, so running workers keep their
   backend and toggling touches no budgets/dedup state. In `handle_key` the guard order is
   load-bearing (Ctrl+C → shutting_down → init_in_flight → search → cleanup modal →
-  fatal error, where `r` = retry discovery and `A`/`a`/`R`/`f`/`o`/`u` answer unavailable →
+  fatal error, where `r` = retry discovery and `A`/`a`/`R`/`f`/`o`/`u`/`x` answer unavailable →
   `C` → `?`/`q`/tabs → help → global `r`/`A` → tab handlers, where Dashboard-only `o`/`R`/`u`
   live); guards answer action
   keys with `set_status` (⚠ persists, info expires after `STATUS_INFO_TTL`) instead of dropping
   them, and in normal chrome feedback goes only in the status-bar row (`draw_status_bar`),
   never the header line (the fatal-error screen folds it into its own lines instead).
-  New action keys must join `is_action_key` (`r`/`R`/`A`/`a`/`f`/`o`/`u`/F5) — the
+  New action keys must join `is_action_key` (`r`/`R`/`A`/`a`/`f`/`o`/`u`/`x`/F5) — the
   shutting_down/init_in_flight/help guards key off it — *and* be added to the fatal-error
   guard's separate explicit list, which does not consult `is_action_key` (F5 is currently
   missing there and drops silently in that state); search intentionally treats action
@@ -263,7 +263,7 @@ schema/rust-version notes); process details in `CONTRIBUTING.md`.
   `Finished` up to `SHUTDOWN_GRACE` (30 s) before tree-killing `WorkerInfo.pid`s. Worktree
   pane rows come from a cached async scan merged with live workers and `pending_deletes`
   (shown as Deleting, overriding Orphan) in `worktree_rows()` — never disk in draw.
-  Uppercase `C` (lowercase `c` = Conflict filter/cancel alias) scans
+  Uppercase `C` (lowercase `c` = Dashboard-only Conflicted filter) scans
   `for_cleanup` then needs `y`/`Y`/`Enter` (any other key cancels the modal, `q` included);
   candidates are Orphan +
   RegisteredMissing only, re-filtered at execute time against running + `pending_deletes`.

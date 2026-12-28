@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `x` is now the only In Progress cancel key: the undocumented `c`
+  alias is removed (`c` means only the Dashboard Conflicted filter),
+  so pressing it on In Progress reports no action instead of
+  cancelling a worker or dropping a queued PR (#41). `x` also now
+  gives status feedback in the shutting-down, preparing, help, and
+  fatal-error states instead of dropping silently.
+
 ## [0.1.2] - 2026-12-23
 
 ### Fixed
