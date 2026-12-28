@@ -65,9 +65,19 @@ schema/rust-version notes); process details in `CONTRIBUTING.md`.
   manual `r` is unaffected, running workers drain, queued auto workers drop at revalidation
   `decide()` (not counted). Don't gate only at enqueue/refresh (in-flight revalidations slip
   through) or purge the queue bypassing `decide()`; toggling must not reset budgets or
-  `suppress_signature`. Settings rows are coupled in four places: `draw_settings` rows vec
-  *and* its `Length(8)` block height (6 rows, indices 0–5), the `adjust_setting` match
-  (arm 5 cycles `worker_backend`), and the `.min(5)` selection clamp — change all together.
+  `suppress_signature`. **Category scope (#43):** `Settings.auto_resolve_categories`
+  (persisted `Vec<AutoResolveKind>`, default all four kinds via named serde default —
+  Needs Attention / CI Failed / Changes Requested / Conflicted, the only dispatchable
+  kinds; tolerant `Unknown` deserialization + `sanitize()` drop/fallback) narrows the
+  Auto branch further: `App::auto_resolve_eligible` any-matches the scope through the
+  exact `filter_matches` predicates (never `active_filter`/search), precomputed into
+  `DecideCtx.auto_resolve_eligible` at all three sites (Manual passes `true` and ignores
+  it), gated in `decide()` after the master switch and before budget/dedup with the
+  same bookkeeping-progress semantics. A lone review-thread PR is covered *only* by
+  Needs Attention. Settings rows are coupled in four places: `draw_settings` rows vec
+  *and* its height-adaptive block height (10 rows, indices 0–9; scope bool rows 1–4
+  directly under the master row), the `adjust_setting` match (arms 1–4 toggle kinds,
+  arm 9 cycles `worker_backend`), and the `.min(9)` selection clamp — change all together.
   Backend cycling snapshots into `WorkerJob` at dispatch, so running workers keep their
   backend and toggling touches no budgets/dedup state. In `handle_key` the guard order is
   load-bearing (Ctrl+C → shutting_down → init_in_flight → search → cleanup modal →

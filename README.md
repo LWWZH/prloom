@@ -217,7 +217,16 @@ budget) continues until the reviewer comments on the new head.
   workers are dropped at revalidation without counting a round, and manual
   `r` still works. Polling, settlement, and episode bookkeeping continue, and
   budgets/deduplication are preserved — turning it back ON resumes the same
-  episode and refreshes immediately.
+  episode and refreshes immediately. On top of the master switch, the four
+  Settings rows below it scope automatic dispatch by kind (#43): with AUTO on,
+  only PRs matching at least one ON kind auto-dispatch (Needs Attention = any
+  actionable reason, including a lone review thread; CI Failed; Changes
+  Requested, current-head only; Conflicted). Out-of-scope PRs wait with a
+  category stop reason in Details/Logs; narrowing the scope drops queued auto
+  workers for now-ineligible PRs at revalidation (not counted), running workers
+  finish, and manual `r` ignores the scope. Waiting / Unusual CI / Ready for
+  Review / Ready to Merge are never dispatchable, so they are not offered as
+  kinds. The header shows the narrowed scope (`AUTO ON (CI Failed)`).
 - **Round budget.** Default 3 automatic rounds per episode. The first manual
   dispatch in an episode counts toward that budget; manual extras beyond it
   are counted separately and never restore it. An episode ends when a settled
@@ -356,7 +365,9 @@ chosen with letter keys; exactly one is active at a time (`All PRs` by
 default). Selecting a chip replaces the previous one, and re-selecting
 the active chip (or pressing `Space`) returns to `All PRs`. The views
 overlap — a PR can appear in several — and filtering is display-only:
-it never affects dispatch.
+the active chip and search text never affect dispatch. (Separately, the
+persisted auto-resolve scope in Settings reuses these same predicates to
+limit automatic dispatch by kind — see "Auto-resolve toggle" above.)
 
 | Key | Filter |
 |---|---|
@@ -426,7 +437,8 @@ PR; `a` shows all entries again.
 ### Settings keys
 
 `↑↓` / `j` / `k` select a row, `←` / `→` adjust it (saved immediately),
-and `Enter` on the first row toggles auto-resolve. See
+and `Enter` on the first row toggles auto-resolve, or on rows 2–5 toggles
+that auto-resolve scope kind. See
 [Configuration](#configuration) for defaults and ranges.
 
 ## Configuration
@@ -438,6 +450,10 @@ clamped to sane ranges on load. In tab order:
 | Setting | Default | Range |
 |---|---|---|
 | Auto-resolve workers | OFF | on/off |
+| Auto-resolve: Needs Attention | ON | on/off (any actionable reason, incl. lone review threads) |
+| Auto-resolve: CI Failed | ON | on/off (current-head CI failures) |
+| Auto-resolve: Changes Requested | ON | on/off (current-head Request Changes only) |
+| Auto-resolve: Conflicted | ON | on/off (merge conflicts) |
 | Worker concurrency | 2 | 1–16 |
 | Automatic round limit | 3 | 0–20 |
 | PR poll interval | 180s | 5–3600s |
@@ -536,10 +552,10 @@ unicode-width.
 | `STATE STALE` banner | The last `gh` poll failed — dispatch is paused by design. Check `gh auth status`, network, and rate limits in Logs. |
 | "head repository is not writable" | You lack write permission on the PR's head repository (common for forks); Prloom will never dispatch such a PR. |
 | "Needs Attention (details unavailable)" | The per-PR detail fetch (threads/permissions) failed, so the row is display-only until a later poll succeeds. See Logs for the fetch error; press `f` to refresh. |
-| Actionable PR never auto-queues | Auto-resolve is probably OFF — check the header banner, press `A` (or `a` on the Dashboard, or use Settings row 1), or press `r` to resolve manually. |
+| Actionable PR never auto-queues | Auto-resolve is probably OFF — check the header banner, press `A` (or `a` on the Dashboard, or use Settings row 1), or press `r` to resolve manually. If AUTO is on but the header shows a scope (e.g. `AUTO ON (CI Failed)`), the PR's kind may be out of scope — see its Details stop reason; widen the scope in Settings rows 2–5 or press `r`. |
 | "budget exhausted" | The episode's automatic rounds are used up. Press `R` (or the `[ Reset rounds (R) ]` Details button) to reset counters and suppression, press `r` for a manual extra round (still gated), or wait for a clean settle (*Waiting Merge*), which ends the episode. |
 | Worker never starts, queue grows | Concurrency cap reached, or revalidation keeps failing/settling — see In Progress and Logs for the exact gate reason. |
-| Dependency shown as missing | Install `git` and `gh` (`gh auth login` for `gh` itself), plus the backend selected in Settings (row 6) — only that CLI is required. See the exact probe error in Logs/Settings. |
+| Dependency shown as missing | Install `git` and `gh` (`gh auth login` for `gh` itself), plus the backend selected in Settings (row 10) — only that CLI is required. See the exact probe error in Logs/Settings. |
 | Selected backend CLI missing / not authenticated | Install the selected CLI and log in with its own commands — Prloom handles no keys or tokens. A missing binary is an uncounted infrastructure failure (retried on later polls); a bad login exits without pushing, which counts a round and suppresses same-signature auto-redispatch (reset with `R`). |
 | Corrupt state file | The load error is logged in Logs and Prloom starts with defaults instead of panicking. Fix or delete the `state.json` noted in the log entry. |
 | All workers fail with "worktree creation failed" | A repo hook (e.g. `post-checkout`) whose backing binary has vanished can make `git worktree add` exit 127. Prloom disables hooks for its own git operations, but the agent's own commits may still trip the broken hook — repair the hooks in the main checkout (e.g. re-run `prek install`). Failures are uncounted and retried on later polls. |

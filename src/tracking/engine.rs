@@ -271,6 +271,17 @@ pub struct DecideCtx {
     /// the Auto branch (settlement, episode end/start, carry-over)
     /// still happens either way.
     pub auto_resolve_enabled: bool,
+    /// Whether this PR matches at least one kind in the persisted
+    /// auto-resolve scope (#43), precomputed by the caller via the
+    /// Dashboard `filter_matches` predicates so the engine stays
+    /// pure and single-sourced. Only consulted in the Auto branch
+    /// after the master switch; Manual ignores it entirely.
+    pub auto_resolve_eligible: bool,
+    /// Human-readable scope (e.g. `"CI Failed"`, `"none"`) for the
+    /// category stop reason; empty when the caller has no scope to
+    /// name (the Manual path passes `true` with the configured label;
+    /// the Manual branch ignores both fields).
+    pub auto_resolve_scope_label: String,
     pub now: DateTime<Utc>,
 }
 
@@ -377,6 +388,22 @@ pub fn decide(
                 Some("auto resolve disabled (toggle with A or in Settings)".into());
             return Decision::Wait("auto resolve disabled".into());
         }
+        if !ctx.auto_resolve_eligible {
+            // Category scope (#43): same bookkeeping/progress rules as
+            // AUTO-OFF above (settlement/episode/carry-over already ran;
+            // budgets/dedup untouched), just a narrower decline. The
+            // master switch takes precedence so its reason stays the
+            // primary explanation when both apply.
+            let scope = if ctx.auto_resolve_scope_label.is_empty() {
+                "none".to_string()
+            } else {
+                ctx.auto_resolve_scope_label.clone()
+            };
+            tracker.last_stop_reason = Some(format!(
+                "auto-resolve disabled for this category — scope: {scope}"
+            ));
+            return Decision::Wait("auto-resolve not enabled for this category".into());
+        }
         if tracker.auto_rounds_used >= ctx.auto_limit {
             tracker.phase = Phase::Exhausted;
             tracker.last_stop_reason = Some(format!(
@@ -405,7 +432,17 @@ mod tests {
             has_active_worker: false,
             auto_limit: 3,
             auto_resolve_enabled: true,
+            auto_resolve_eligible: true,
+            auto_resolve_scope_label: "Needs Attention (all actionable)".into(),
             now,
+        }
+    }
+
+    fn ctx_ineligible(now: DateTime<Utc>) -> DecideCtx {
+        DecideCtx {
+            auto_resolve_eligible: false,
+            auto_resolve_scope_label: "CI Failed".into(),
+            ..ctx(now)
         }
     }
 
@@ -918,6 +955,127 @@ mod tests {
             t.last_stop_reason.as_deref(),
             Some("auto resolve disabled (toggle with A or in Settings)")
         );
+    }
+
+    #[test]
+    fn category_ineligible_waits_with_scope_reason_and_manual_still_dispatches() {
+        let now = Utc::now();
+        let pr = failing_pr();
+        let ev = evaluate(&pr, "me");
+        let mut t = TrackerState::new(42);
+        match decide(&mut t, &pr, &ev, &ctx_ineligible(now), DispatchSource::Auto) {
+            Decision::Wait(why) => {
+                assert_eq!(why, "auto-resolve not enabled for this category")
+            }
+            Decision::Dispatch => panic!("ineligible category must not auto-dispatch"),
+        }
+        assert_eq!(
+            t.last_stop_reason.as_deref(),
+            Some("auto-resolve disabled for this category — scope: CI Failed")
+        );
+        // Budgets/dedup untouched, no phase change to Exhausted.
+        assert_eq!(t.auto_rounds_used, 0);
+        assert!(!t.suppress_signature);
+        assert_eq!(t.phase, Phase::Active);
+        // Manual ignores category eligibility entirely (same ctx).
+        assert_eq!(
+            decide(
+                &mut t,
+                &pr,
+                &ev,
+                &ctx_ineligible(now),
+                DispatchSource::Manual
+            ),
+            Decision::Dispatch
+        );
+    }
+
+    #[test]
+    fn category_ineligible_bookkeeping_still_progresses() {
+        let now = Utc::now();
+        // Settlement gate opens while ineligible, then waits (mirrors
+        // the AUTO-OFF bookkeeping test).
+        let mut t = TrackerState::new(42);
+        t.phase = Phase::Settling;
+        t.settling_started_at = Some(now);
+        let pr = failing_pr();
+        let ev = evaluate(&pr, "me");
+        assert!(matches!(
+            decide(&mut t, &pr, &ev, &ctx_ineligible(now), DispatchSource::Auto),
+            Decision::Wait(_)
+        ));
+        assert!(!t.is_settling());
+        assert_eq!(t.phase, Phase::Active);
+        // An ended episode still restarts on the now-actionable PR.
+        let mut t2 = TrackerState::new(42);
+        t2.episode_ended = true;
+        t2.phase = Phase::WaitingMerge;
+        assert!(matches!(
+            decide(
+                &mut t2,
+                &pr,
+                &ev,
+                &ctx_ineligible(now),
+                DispatchSource::Auto
+            ),
+            Decision::Wait(_)
+        ));
+        assert!(!t2.episode_ended);
+        assert_eq!(t2.episode, 2);
+        assert_eq!(t2.phase, Phase::Active);
+    }
+
+    #[test]
+    fn category_check_sits_between_master_switch_and_budget() {
+        let now = Utc::now();
+        let pr = failing_pr();
+        let ev = evaluate(&pr, "me");
+        // Master OFF wins over category (and over budget): reason and
+        // phase stay exactly the AUTO-OFF ones.
+        let mut t = TrackerState::new(42);
+        t.auto_rounds_used = 3;
+        let both_off = DecideCtx {
+            auto_resolve_enabled: false,
+            ..ctx_ineligible(now)
+        };
+        assert!(matches!(
+            decide(&mut t, &pr, &ev, &both_off, DispatchSource::Auto),
+            Decision::Wait(_)
+        ));
+        assert_eq!(
+            t.last_stop_reason.as_deref(),
+            Some("auto resolve disabled (toggle with A or in Settings)")
+        );
+        assert_eq!(t.phase, Phase::Active, "must not mark Exhausted");
+        // Category wins over budget: ineligible + exhausted waits with
+        // the category reason, phase untouched, so widening the scope
+        // later resumes against the same (still exhausted) budget.
+        let mut t2 = TrackerState::new(42);
+        t2.auto_rounds_used = 3;
+        assert!(matches!(
+            decide(
+                &mut t2,
+                &pr,
+                &ev,
+                &ctx_ineligible(now),
+                DispatchSource::Auto
+            ),
+            Decision::Wait(_)
+        ));
+        assert_eq!(
+            t2.last_stop_reason.as_deref(),
+            Some("auto-resolve disabled for this category — scope: CI Failed")
+        );
+        assert_eq!(t2.phase, Phase::Active);
+        assert_eq!(t2.auto_rounds_used, 3);
+        // Eligible + exhausted still exhausts as before.
+        let mut t3 = TrackerState::new(42);
+        t3.auto_rounds_used = 3;
+        assert!(matches!(
+            decide(&mut t3, &pr, &ev, &ctx(now), DispatchSource::Auto),
+            Decision::Wait(_)
+        ));
+        assert_eq!(t3.phase, Phase::Exhausted);
     }
 
     #[test]

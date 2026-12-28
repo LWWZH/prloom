@@ -12,7 +12,7 @@ complete contributor reference in the repo.
   only; older versions are not supported. CI verifies the declared floor.
 - To *run* the app against a real repository you also need `git`, an
   authenticated `gh` (`gh auth login`, needs the `repo` scope), and the
-  worker backend CLI selected in Settings (row 6; default `opencode`, or
+  worker backend CLI selected in Settings (row 10; default `opencode`, or
   `claude` / `codex` / `copilot`) on `PATH`, authenticated with that CLI's
   own login. Only the selected backend is required. **Tests need none of
   these and no network.**

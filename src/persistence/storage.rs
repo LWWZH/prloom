@@ -289,6 +289,49 @@ mod tests {
     }
 
     #[test]
+    fn legacy_file_without_categories_loads_all_kinds_and_narrowed_roundtrips() {
+        use crate::config::settings::{AutoResolveKind, default_auto_resolve_categories};
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path().to_path_buf());
+        // Pre-#43 file (AUTO ON, no categories field): loads with the
+        // full scope, so behaviour is unchanged.
+        std::fs::write(
+            dir.path().join("state.json"),
+            r#"{"schema_version":1,"settings":{"worker_concurrency":3,"auto_round_limit":3,"poll_interval_seconds":15,"settlement_timeout_minutes":30,"auto_resolve_enabled":true},"trackers":[],"worker_registry":[]}"#,
+        )
+        .unwrap();
+        let loaded = storage.load().unwrap();
+        assert!(loaded.settings.auto_resolve_enabled);
+        assert_eq!(
+            loaded.settings.auto_resolve_categories,
+            default_auto_resolve_categories()
+        );
+        // A narrowed scope persists across save/load.
+        let mut state = PersistedState::default();
+        state.settings.auto_resolve_enabled = true;
+        state.settings.auto_resolve_categories = vec![AutoResolveKind::CiFailed];
+        storage.save(&state).unwrap();
+        let loaded = storage.load().unwrap();
+        assert_eq!(
+            loaded.settings.auto_resolve_categories,
+            vec![AutoResolveKind::CiFailed]
+        );
+        assert!(loaded.settings.auto_resolve_is_narrowed());
+        // Unknown hand-edited kind values never fail the load.
+        std::fs::write(
+            dir.path().join("state.json"),
+            r#"{"schema_version":1,"settings":{"worker_concurrency":3,"auto_round_limit":3,"poll_interval_seconds":15,"settlement_timeout_minutes":30,"auto_resolve_enabled":true,"auto_resolve_categories":["ci_failed","banana",42]},"trackers":[],"worker_registry":[]}"#,
+        )
+        .unwrap();
+        let loaded = storage.load().unwrap();
+        assert_eq!(
+            loaded.settings.auto_resolve_categories,
+            vec![AutoResolveKind::CiFailed],
+            "load sanitizes: unknown entries dropped, known kinds kept"
+        );
+    }
+
+    #[test]
     fn legacy_file_without_backend_loads_opencode() {
         let dir = tempfile::tempdir().unwrap();
         let storage = Storage::new(dir.path().to_path_buf());

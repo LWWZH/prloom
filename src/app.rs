@@ -1,5 +1,5 @@
 use crate::command::{CommandRunner, TokioCommandRunner, kill_process_tree};
-use crate::config::settings::Settings;
+use crate::config::settings::{AutoResolveKind, Settings};
 use crate::domain::*;
 use crate::git::repository::{DepsStatus, RepoDiscovery, check_dependencies, discover, push_url};
 use crate::github::client::{FetchProgress, GithubClient};
@@ -31,6 +31,19 @@ pub enum Filter {
     Waiting,
     ReadyForReview,
     ReadyToMerge,
+}
+
+/// The Dashboard filter whose predicate defines a persisted
+/// auto-resolve kind (#43). Only the four actionable kinds have a
+/// mapping; the non-actionable filters are never scope kinds.
+fn kind_filter(kind: AutoResolveKind) -> Filter {
+    match kind {
+        AutoResolveKind::NeedsAttention => Filter::NeedsAttention,
+        AutoResolveKind::CiFailed => Filter::CiFailed,
+        AutoResolveKind::ChangesRequested => Filter::ChangesRequested,
+        AutoResolveKind::Conflicted => Filter::Conflicted,
+        AutoResolveKind::Unknown => Filter::NeedsAttention,
+    }
 }
 
 impl Filter {
@@ -727,6 +740,21 @@ impl App {
                     && !tracker.map(|t| t.is_settling()).unwrap_or(false)
             }
         }
+    }
+
+    /// Whether `pr` is inside the persisted auto-resolve scope
+    /// (#43): any-match over the enabled kinds, reusing the exact
+    /// `filter_matches` predicates so eligibility can never diverge
+    /// from the Dashboard triage views. Deliberately independent of
+    /// `active_filter` and the search text — those stay display-only
+    /// and never narrow or widen dispatch. Callers must have the
+    /// PR's evaluation inserted first (`filter_matches` reads it).
+    pub fn auto_resolve_eligible(&self, pr: &PullRequestSnapshot) -> bool {
+        self.settings
+            .auto_resolve_categories
+            .iter()
+            .filter(|k| **k != AutoResolveKind::Unknown)
+            .any(|k| self.filter_matches(kind_filter(*k), pr))
     }
 
     pub fn filtered_prs(&self) -> Vec<&PullRequestSnapshot> {
@@ -1579,6 +1607,11 @@ impl App {
                     let ev = evaluate(pr, &me);
                     self.evaluations.insert(pr.number, ev.clone());
                     let has_worker = self.has_active_worker(pr.number);
+                    // Category scope (#43) is computed from the
+                    // just-inserted evaluation, before the tracker
+                    // entry mutably borrows `self`.
+                    let auto_eligible = self.auto_resolve_eligible(pr);
+                    let scope_label = self.settings.auto_resolve_scope_label();
                     let timeout_min = self.settings.settlement_timeout_minutes;
                     let (decision, before_phase, after_phase, timed_out_warn) = {
                         let tracker = self
@@ -1593,6 +1626,8 @@ impl App {
                             has_active_worker: has_worker,
                             auto_limit: self.settings.auto_round_limit,
                             auto_resolve_enabled: self.settings.auto_resolve_enabled,
+                            auto_resolve_eligible: auto_eligible,
+                            auto_resolve_scope_label: scope_label,
                             now,
                         };
                         let before_phase = format!("{:?}", tracker.phase);
@@ -1734,6 +1769,11 @@ impl App {
             self.note_unknown_check_states(&snapshot);
             let ev = evaluate(&snapshot, self.me.as_deref().unwrap_or(""));
             self.evaluations.insert(snapshot.number, ev.clone());
+            // Re-gate queued auto workers against the *current*
+            // scope here, inside decide() (#43): a scope narrowed
+            // after enqueue drops the entry uncounted; Manual
+            // entries ignore eligibility in decide().
+            let auto_eligible = self.auto_resolve_eligible(&snapshot);
             let ctx = DecideCtx {
                 me: self.me.clone().unwrap_or_default(),
                 fresh: true,
@@ -1743,6 +1783,8 @@ impl App {
                     .any(|w| w.pr_number == snapshot.number && w.status.is_running()),
                 auto_limit: self.settings.auto_round_limit,
                 auto_resolve_enabled: self.settings.auto_resolve_enabled,
+                auto_resolve_eligible: auto_eligible,
+                auto_resolve_scope_label: self.settings.auto_resolve_scope_label(),
                 now: Utc::now(),
             };
             let tracker = self
@@ -2040,6 +2082,10 @@ impl App {
             has_active_worker: self.has_active_worker(pr.number),
             auto_limit: self.settings.auto_round_limit,
             auto_resolve_enabled: self.settings.auto_resolve_enabled,
+            // Manual dispatch ignores the category scope entirely
+            // (#43): decide()'s Manual branch never reads this.
+            auto_resolve_eligible: true,
+            auto_resolve_scope_label: self.settings.auto_resolve_scope_label(),
             now: Utc::now(),
         };
         let tracker = self
@@ -2277,7 +2323,10 @@ impl App {
         if self.settings.auto_resolve_enabled {
             self.log_info(
                 None,
-                "auto-resolve ON: automatic dispatch resumed (episode budgets/dedup unchanged)",
+                format!(
+                    "auto-resolve ON (scope: {}): automatic dispatch resumed (episode budgets/dedup unchanged)",
+                    self.settings.auto_resolve_scope_label()
+                ),
             );
             self.set_status("AUTO: OFF → ON — automatic dispatch resumed");
             self.spawn_refresh(refresh_tx);
@@ -2287,6 +2336,49 @@ impl App {
                 "auto-resolve OFF: no new automatic dispatch; running workers finish, queued auto workers will be dropped at revalidation (not counted), manual r still works",
             );
             self.set_status("AUTO: ON → OFF — manual only (r still works)");
+        }
+        self.spawn_revalidations(reval_tx);
+    }
+
+    /// Flip one kind in the persisted auto-resolve scope (#43).
+    /// Mirrors the master toggle's semantics: budgets,
+    /// `suppress_signature`, and episode/settlement state are
+    /// untouched; running workers finish; queued auto workers for
+    /// now-ineligible PRs drop (not counted) when their revalidation
+    /// re-runs `decide()`; manual `r` is unaffected. When the master
+    /// switch is ON a newly eligible kind should dispatch promptly,
+    /// so this kicks a refresh as well as pumping revalidations.
+    fn toggle_auto_resolve_kind(
+        &mut self,
+        kind: AutoResolveKind,
+        reval_tx: &mpsc::UnboundedSender<RevalMsg>,
+        refresh_tx: &mpsc::UnboundedSender<RefreshMsg>,
+    ) {
+        if kind == AutoResolveKind::Unknown {
+            return;
+        }
+        let now_included = if self.settings.auto_resolve_includes(kind) {
+            self.settings.auto_resolve_categories.retain(|k| *k != kind);
+            false
+        } else {
+            self.settings.auto_resolve_categories.push(kind);
+            true
+        };
+        self.settings.sanitize();
+        self.save_state();
+        let scope = self.settings.auto_resolve_scope_label();
+        self.log_info(
+            None,
+            format!(
+                "auto-resolve scope: {} {} — scope now: {} (episode budgets/dedup unchanged; running workers finish, queued auto workers for now-ineligible PRs drop at revalidation (not counted), manual r still works)",
+                kind.label(),
+                if now_included { "on" } else { "off" },
+                scope,
+            ),
+        );
+        self.set_status(format!("AUTO scope → {scope}"));
+        if self.settings.auto_resolve_enabled {
+            self.spawn_refresh(refresh_tx);
         }
         self.spawn_revalidations(reval_tx);
     }
@@ -2304,25 +2396,33 @@ impl App {
                 self.toggle_auto_resolve(reval_tx, refresh_tx);
                 return;
             }
-            1 => {
+            1..=4 => {
+                // Auto-resolve scope rows (#43): bool rows like row 0,
+                // either arrow flips the kind; direction is meaningless.
+                let _ = delta;
+                let kind = AutoResolveKind::ALL[self.settings_selected - 1];
+                self.toggle_auto_resolve_kind(kind, reval_tx, refresh_tx);
+                return;
+            }
+            5 => {
                 let v = self.settings.worker_concurrency as i64 + delta;
                 self.settings.worker_concurrency = v.clamp(1, 16) as usize;
             }
-            2 => {
+            6 => {
                 let v = self.settings.auto_round_limit as i64 + delta;
                 self.settings.auto_round_limit = v.clamp(0, 20) as u32;
             }
-            3 => {
+            7 => {
                 let v = self.settings.poll_interval_seconds as i64 + delta * 5;
                 self.settings.poll_interval_seconds = v.clamp(5, 3600) as u64;
                 self.next_poll = tokio::time::Instant::now()
                     + Duration::from_secs(self.settings.poll_interval_seconds);
             }
-            4 => {
+            8 => {
                 let v = self.settings.settlement_timeout_minutes as i64 + delta * 5;
                 self.settings.settlement_timeout_minutes = v.clamp(1, 1440) as u64;
             }
-            5 => {
+            9 => {
                 // Worker-backend row: cycle the selectable backends
                 // (wrapping). Running workers keep their snapshotted
                 // backend; the next started worker uses the new one.
@@ -2333,7 +2433,7 @@ impl App {
                     self.settings.worker_backend.prev()
                 };
             }
-            // Selection is clamped to rows 0..=5 in the key handler;
+            // Selection is clamped to rows 0..=9 in the key handler;
             // anything else is unreachable and must not remap a row.
             _ => {}
         }
@@ -2342,12 +2442,13 @@ impl App {
         self.log_info(
             None,
             format!(
-                "settings updated: auto_resolve={} concurrency={} auto_limit={} poll={}s settlement_timeout={}m backend={}",
+                "settings updated: auto_resolve={} scope={} concurrency={} auto_limit={} poll={}s settlement_timeout={}m backend={}",
                 if self.settings.auto_resolve_enabled {
                     "on"
                 } else {
                     "off"
                 },
+                self.settings.auto_resolve_scope_label(),
                 self.settings.worker_concurrency,
                 self.settings.auto_round_limit,
                 self.settings.poll_interval_seconds,
@@ -2783,12 +2884,15 @@ impl App {
                     self.settings_selected = self.settings_selected.saturating_sub(1)
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    self.settings_selected = (self.settings_selected + 1).min(5)
+                    self.settings_selected = (self.settings_selected + 1).min(9)
                 }
                 KeyCode::Left => self.adjust_setting(-1, reval_tx, refresh_tx),
                 KeyCode::Right => self.adjust_setting(1, reval_tx, refresh_tx),
-                KeyCode::Enter if self.settings_selected == 0 => {
-                    self.toggle_auto_resolve(reval_tx, refresh_tx)
+                // Enter flips the bool rows (master switch row 0 and
+                // the auto-resolve scope rows 1–4, #43); adjust_setting
+                // ignores direction for those arms.
+                KeyCode::Enter if matches!(self.settings_selected, 0..=4) => {
+                    self.adjust_setting(1, reval_tx, refresh_tx)
                 }
                 _ => {
                     if let KeyCode::Char(c) = key.code {
@@ -3918,7 +4022,7 @@ mod tests {
     async fn settings_backend_row_cycles_wraps_and_preserves_budgets() {
         let (mut app, _dir) = test_app();
         app.tab = Tab::Settings;
-        app.settings_selected = 5;
+        app.settings_selected = 9;
         let mut t = TrackerState::new(42);
         t.auto_rounds_used = 2;
         t.manual_extra_rounds = 1;
@@ -3943,15 +4047,204 @@ mod tests {
             WorkerBackend::Copilot,
             "left wraps below the first backend"
         );
-        // Selection clamp knows row 5 exists and stops there.
+        // Selection clamp knows row 9 exists and stops there.
         press_key(&mut app, KeyCode::Down).await;
-        assert_eq!(app.settings_selected, 5);
+        assert_eq!(app.settings_selected, 9);
         // Backend changes never reset budgets or dedup suppression.
         let t = &app.trackers[&42];
         assert_eq!(t.auto_rounds_used, 2);
         assert_eq!(t.manual_extra_rounds, 1);
         assert!(t.suppress_signature);
         assert_eq!(t.last_signature.as_deref(), Some("abc|ci:x"));
+    }
+
+    #[test]
+    fn auto_resolve_eligible_any_match_reuses_filter_predicates() {
+        use crate::domain::test_support::*;
+        let (mut app, _dir) = test_app();
+        app.me = Some("me".into());
+        let mut failed = base_pr();
+        failed.checks.push(check(
+            "ci",
+            "aaa111",
+            CheckStatus::Completed,
+            Conclusion::Failure,
+        ));
+        let mut changes = base_pr();
+        changes.review_decision = ReviewDecision::ChangesRequested;
+        changes
+            .reviews
+            .push(review("rev", "CHANGES_REQUESTED", "aaa111"));
+        let mut conflicted = base_pr();
+        conflicted.mergeable = Mergeable::Conflicting;
+        let mut threaded = base_pr();
+        threaded.threads.push(thread("t1", "other", Some("aaa111")));
+        let mut unusual = base_pr();
+        unusual.checks.push(check(
+            "gate",
+            "aaa111",
+            CheckStatus::Completed,
+            Conclusion::ActionRequired,
+        ));
+        let eligible = |app: &mut App, pr: &PullRequestSnapshot| {
+            app.evaluations.insert(pr.number, evaluate(pr, "me"));
+            app.auto_resolve_eligible(pr)
+        };
+        // CI Failed only: the CI PR matches; review/conflict/thread
+        // PRs wait (a lone thread is covered by no specific kind).
+        app.settings.auto_resolve_categories = vec![AutoResolveKind::CiFailed];
+        assert!(eligible(&mut app, &failed));
+        assert!(!eligible(&mut app, &changes));
+        assert!(!eligible(&mut app, &conflicted));
+        assert!(!eligible(&mut app, &threaded));
+        assert!(!eligible(&mut app, &unusual));
+        // Any-match union: CI + Conflicted admits both, still not CR.
+        app.settings.auto_resolve_categories =
+            vec![AutoResolveKind::CiFailed, AutoResolveKind::Conflicted];
+        assert!(eligible(&mut app, &failed));
+        assert!(eligible(&mut app, &conflicted));
+        assert!(!eligible(&mut app, &changes));
+        // Needs Attention (the default) admits every actionable PR,
+        // including the thread-only one — but never unusual-only.
+        app.settings.auto_resolve_categories = vec![AutoResolveKind::NeedsAttention];
+        for pr in [&failed, &changes, &conflicted, &threaded] {
+            assert!(eligible(&mut app, pr), "NA must admit actionable PRs");
+        }
+        assert!(!eligible(&mut app, &unusual));
+        // Empty scope admits nothing, whatever the view state is.
+        app.settings.auto_resolve_categories = vec![];
+        app.active_filter = Filter::Waiting;
+        app.search = "zzz-no-match".into();
+        assert!(!eligible(&mut app, &failed));
+        // ...and a matching scope still admits under a non-matching
+        // chip/search: the view never narrows or widens the scope.
+        app.settings.auto_resolve_categories = vec![AutoResolveKind::CiFailed];
+        assert!(eligible(&mut app, &failed));
+    }
+
+    #[tokio::test]
+    async fn settings_scope_rows_toggle_preserve_state_and_persist() {
+        let (mut app, _dir) = test_app();
+        app.tab = Tab::Settings;
+        let mut t = TrackerState::new(42);
+        t.auto_rounds_used = 2;
+        t.manual_extra_rounds = 1;
+        t.suppress_signature = true;
+        t.last_signature = Some("abc|ci:x".into());
+        t.episode = 2;
+        app.trackers.insert(42, t);
+        // Row 2 = CI Failed (rows: 0 master, 1 NA, 2 CI, 3 CR, 4 Conf).
+        app.settings_selected = 2;
+        press_key(&mut app, KeyCode::Right).await;
+        assert!(
+            !app.settings
+                .auto_resolve_includes(AutoResolveKind::CiFailed),
+            "right arrow flips the kind off"
+        );
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("AUTO scope → Needs Attention (all actionable)")
+        );
+        // Enter flips it back on (bool row, direction ignored).
+        press_key(&mut app, KeyCode::Enter).await;
+        assert!(
+            app.settings
+                .auto_resolve_includes(AutoResolveKind::CiFailed)
+        );
+        // Toggling kinds never resets budgets/dedup/episode state.
+        let t = &app.trackers[&42];
+        assert_eq!(t.auto_rounds_used, 2);
+        assert_eq!(t.manual_extra_rounds, 1);
+        assert!(t.suppress_signature);
+        assert_eq!(t.last_signature.as_deref(), Some("abc|ci:x"));
+        assert_eq!(t.episode, 2);
+        // Persisted immediately: a reload sees the flipped-off kind.
+        press_key(&mut app, KeyCode::Left).await;
+        let loaded = app.storage.load().expect("state must reload");
+        assert!(
+            !loaded
+                .settings
+                .auto_resolve_includes(AutoResolveKind::CiFailed),
+            "kind toggle must persist to state.json"
+        );
+        assert!(
+            loaded
+                .settings
+                .auto_resolve_includes(AutoResolveKind::NeedsAttention)
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_r_queues_pr_outside_auto_scope() {
+        use crate::domain::test_support::*;
+        let (mut app, _dir) = test_app();
+        app.settings.auto_resolve_categories = vec![AutoResolveKind::CiFailed];
+        let mut pr = base_pr();
+        pr.review_decision = ReviewDecision::ChangesRequested;
+        pr.reviews
+            .push(review("rev", "CHANGES_REQUESTED", "aaa111"));
+        app.me = Some("me".into());
+        app.last_refresh = Some(app.now());
+        app.evaluations.insert(pr.number, evaluate(&pr, "me"));
+        assert!(
+            !app.auto_resolve_eligible(&pr),
+            "precondition: out of scope"
+        );
+        app.client = Some(Arc::new(GithubClient::new(
+            Arc::new(crate::command::fake::FakeRunner::new()),
+            RepositoryId::new("github.com", "me", "repo"),
+        )));
+        app.prs = vec![pr];
+        press_key(&mut app, KeyCode::Char('r')).await;
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("PR #42 queued (manual) — revalidating…"),
+            "manual r must ignore the category scope (#43)"
+        );
+        assert_eq!(app.revalidating, 1);
+    }
+
+    #[test]
+    fn queued_auto_worker_drops_uncounted_when_scope_narrows() {
+        use crate::domain::test_support::*;
+        let (mut app, _dir) = test_app();
+        app.me = Some("me".into());
+        // Scope = CI Failed only; the revalidated snapshot is a
+        // changes-requested PR enqueued as Auto before narrowing.
+        app.settings.auto_resolve_enabled = true;
+        app.settings.auto_resolve_categories = vec![AutoResolveKind::CiFailed];
+        let mut pr = base_pr();
+        pr.review_decision = ReviewDecision::ChangesRequested;
+        pr.reviews
+            .push(review("rev", "CHANGES_REQUESTED", "aaa111"));
+        app.prs = vec![pr.clone()];
+        app.evaluations.insert(pr.number, evaluate(&pr, "me"));
+        let (worker_tx, _worker_rx) = mpsc::unbounded_channel();
+        app.handle_revalidation(
+            RevalMsg {
+                pr_number: pr.number,
+                source: DispatchSource::Auto,
+                result: Ok(pr),
+            },
+            &worker_tx,
+        );
+        assert!(
+            app.workers.is_empty(),
+            "now-ineligible queued auto worker must not start"
+        );
+        let t = &app.trackers[&42];
+        assert_eq!(
+            t.auto_rounds_used, 0,
+            "dropped at revalidation = not counted"
+        );
+        assert_eq!(
+            t.last_stop_reason.as_deref(),
+            Some("auto-resolve disabled for this category — scope: CI Failed")
+        );
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("PR #42 not started: auto-resolve not enabled for this category")
+        );
     }
 
     #[tokio::test]

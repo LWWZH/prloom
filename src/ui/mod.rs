@@ -1,4 +1,5 @@
 use crate::app::{App, Filter, PrepStage, SHUTDOWN_GRACE, WorktreeKind};
+use crate::config::settings::AutoResolveKind;
 use crate::domain::*;
 use crate::logging::event::LogLevel;
 use crate::tracking::engine::Phase;
@@ -413,8 +414,15 @@ fn header(app: &App, compact: bool) -> Paragraph<'_> {
         )),
     ];
     let auto_span = if app.settings.auto_resolve_enabled {
+        // A narrowed scope (#43) is signalled inline, e.g.
+        // `AUTO ON (CI Failed)`; the full scope lives in Settings.
         Span::styled(
-            "AUTO ON  ",
+            format!(
+                "AUTO ON{}  ",
+                app.settings
+                    .auto_resolve_header_suffix()
+                    .unwrap_or_default()
+            ),
             Style::default()
                 .fg(Color::Green)
                 .add_modifier(Modifier::BOLD),
@@ -1350,6 +1358,26 @@ fn detail_lines(app: &App, pr: &PullRequestSnapshot, width: usize) -> Vec<Line<'
                 "Auto-resolve: OFF (press A/a to enable · r to resolve manually)".into(),
                 Style::default().fg(Color::Yellow),
             );
+        } else if app
+            .evaluation_of(pr.number)
+            .map(|e| e.is_actionable())
+            .unwrap_or(false)
+            && !app.auto_resolve_eligible(pr)
+        {
+            // Category scope (#43): AUTO is on, this PR is actionable,
+            // but its kind is out of scope, so it waits — named here
+            // (and in the stop reason above) rather than silently never
+            // dispatching. Non-actionable PRs get no line: they wait for
+            // other reasons regardless of scope. Display-only: decide()
+            // remains the gate.
+            push(
+                &mut lines,
+                format!(
+                    "Auto-resolve: scope {} — this PR waits (r to resolve manually)",
+                    app.settings.auto_resolve_scope_label()
+                ),
+                Style::default().fg(Color::Yellow),
+            );
         }
     }
     lines
@@ -1810,11 +1838,13 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
             Span::styled(format!("   ({hint})"), dim),
         ])
     };
-    let rows: Vec<Line<'static>> = vec![
+    // ON/OFF bool rows (master switch + scope kinds): green when on,
+    // yellow when off — one place so the five rows stay consistent.
+    let bool_row = |label: &str, on: bool, hint: &str| -> Line<'static> {
         row(
-            "Auto-resolve workers",
-            if s.auto_resolve_enabled { "ON" } else { "OFF" }.to_string(),
-            if s.auto_resolve_enabled {
+            label,
+            if on { "ON" } else { "OFF" }.to_string(),
+            if on {
                 Style::default()
                     .fg(Color::Green)
                     .add_modifier(Modifier::BOLD)
@@ -1823,7 +1853,39 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD)
             },
+            hint,
+        )
+    };
+    let rows: Vec<Line<'static>> = vec![
+        bool_row(
+            "Auto-resolve workers",
+            s.auto_resolve_enabled,
             "←→/Enter/A toggle (default OFF)",
+        ),
+        // Auto-resolve scope rows (#43): only the dispatchable
+        // (actionable) Dashboard kinds are offered — Waiting / Ready
+        // for Review / Ready to Merge / Unusual CI can never dispatch
+        // alone, so selecting them would be a silent no-op. Any-match:
+        // a PR auto-dispatches when it matches at least one ON kind.
+        bool_row(
+            "Auto-resolve: Needs Attention",
+            s.auto_resolve_includes(AutoResolveKind::NeedsAttention),
+            "←→/Enter toggle · any actionable, incl. lone review threads",
+        ),
+        bool_row(
+            "Auto-resolve: CI Failed",
+            s.auto_resolve_includes(AutoResolveKind::CiFailed),
+            "←→/Enter toggle · current-head CI failures",
+        ),
+        bool_row(
+            "Auto-resolve: Changes Requested",
+            s.auto_resolve_includes(AutoResolveKind::ChangesRequested),
+            "←→/Enter toggle · current-head Request Changes only",
+        ),
+        bool_row(
+            "Auto-resolve: Conflicted",
+            s.auto_resolve_includes(AutoResolveKind::Conflicted),
+            "←→/Enter toggle · merge conflicts",
         ),
         row(
             "Worker concurrency",
@@ -1857,9 +1919,15 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
         ),
     ];
     let items: Vec<ListItem> = rows.into_iter().map(ListItem::new).collect();
+    // Block height covers all 10 rows when the terminal is tall
+    // enough; at short heights (80x24) it shrinks so the static
+    // read-only pane below keeps every line (incl. Tools) visible,
+    // and the scrollable settings list absorbs the compression by
+    // scrolling to the selection instead.
+    let settings_h = area.height.saturating_sub(10).clamp(8, 12);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(8), Constraint::Min(4)])
+        .constraints([Constraint::Length(settings_h), Constraint::Min(4)])
         .split(area);
     let settings_viewport = chunks[0].height.saturating_sub(2) as usize;
     let mut state = ListState::default().with_offset(
@@ -2047,12 +2115,21 @@ finish; queued auto workers are dropped at revalidation (not counted); manual r 
 works. Polling, settlement, and episode bookkeeping continue, and budgets/dedup are
 preserved — turning it back ON resumes the same episode (and refreshes immediately).
 
+Auto-resolve scope (Settings rows 2–5, ←→/Enter, persisted): with AUTO on, automatic dispatch is limited to
+PRs matching at least one ON kind — Needs Attention (any actionable reason, including a lone review thread) ·
+CI Failed (current-head failures) · Changes Requested (current-head only) · Conflicted. Kinds overlap; matching
+any one is enough. Waiting / Unusual CI / Ready for Review / Ready to Merge are never dispatchable, so they are
+not offered as kinds. Narrowing the scope drops queued auto workers for now-ineligible PRs at revalidation
+(not counted) and waits with a category stop reason (see Details); budgets/dedup are preserved, running workers
+finish, and manual r ignores the scope. The Dashboard's active filter chip and search stay display-only — they
+never change the scope.
+
 Rounds: auto budget default 3 per episode. First manual dispatch counts toward it;
 manual extras beyond the budget are counted separately and never restore it.
 Press R on the Dashboard (button in expanded Details) to reset the selected PR's
 counters and same-signature suppression for the current episode; the next auto
 decision still passes every gate (fresh state, settlement, AUTO on/off).
-A round counts only once the selected worker CLI actually starts (Settings row 6). Same head SHA + same reasons
+A round counts only once the selected worker CLI actually starts (Settings row 10). Same head SHA + same reasons
 never auto-redispatches after no-change/crash/cancel.
 
 Worker prompt first line is minimal (`Resolve PR #N: <categories>`); a static scope block
@@ -2517,6 +2594,10 @@ mod tests {
     fn settings_backend_row_and_all_backend_tools_visible_at_80x24() {
         let mut app = App::new(PathBuf::from("."));
         app.tab = Tab::Settings;
+        // At 80x24 the settings block is height-adaptive (#43): the
+        // scrollable list shows the last rows when row 9 is selected,
+        // keeping the read-only Tools line visible below.
+        app.settings_selected = 9;
         app.deps.git = Some("git version 2.0".into());
         app.deps.gh = Some("gh version 2.0".into());
         app.deps.opencode = Some("opencode 1.0".into());
@@ -2538,7 +2619,7 @@ mod tests {
         }
         // Every backend label (incl. the longest, "Copilot CLI") and
         // the cycle hint must fit at 80 cols (#12 QA row: Settings
-        // row 6 not clipped).
+        // row 10 not clipped).
         for backend in WorkerBackend::ALL {
             app.settings.worker_backend = backend;
             let frame = rendered_frame(&app, 80, 24);
@@ -2647,7 +2728,7 @@ mod tests {
     fn help_text_is_backend_generic() {
         // #12 acceptance: no user-facing string may claim OpenCode is
         // the only worker. HELP_TEXT speaks of "the selected worker
-        // CLI" + Settings row 6, never a specific backend.
+        // CLI" + Settings row 10, never a specific backend.
         assert!(
             !HELP_TEXT.contains("OpenCode"),
             "HELP_TEXT must not name a single backend:\n{HELP_TEXT}"
@@ -2657,8 +2738,20 @@ mod tests {
             "HELP_TEXT must generalise the round-counting line:\n{HELP_TEXT}"
         );
         assert!(
-            HELP_TEXT.contains("Settings row 6"),
+            HELP_TEXT.contains("Settings row 10"),
             "HELP_TEXT must point at the Worker backend setting:\n{HELP_TEXT}"
+        );
+        assert!(
+            HELP_TEXT.contains("Settings rows 2–5"),
+            "HELP_TEXT must document the auto-resolve scope rows (#43):\n{HELP_TEXT}"
+        );
+        assert!(
+            HELP_TEXT.contains("lone review thread"),
+            "HELP_TEXT must document that only Needs Attention covers thread-only PRs (#43):\n{HELP_TEXT}"
+        );
+        assert!(
+            HELP_TEXT.contains("manual r ignores the scope"),
+            "HELP_TEXT must document that manual r ignores the scope (#43):\n{HELP_TEXT}"
         );
         assert!(
             HELP_TEXT.contains("Press R on the Dashboard"),
@@ -2696,6 +2789,141 @@ mod tests {
             !HELP_TEXT.contains("Home newest") && !HELP_TEXT.contains("End oldest"),
             "HELP_TEXT must not keep the inverted Logs keys (#38):\n{HELP_TEXT}"
         );
+    }
+
+    #[test]
+    fn header_signals_narrowed_auto_resolve_scope() {
+        // #43: AUTO ON with a narrowed scope suffixes the scope in
+        // the header; the default all-actionable scope keeps the
+        // bare span, and AUTO OFF is unchanged.
+        let mut app = App::new(PathBuf::from("."));
+        app.settings.auto_resolve_enabled = true;
+        let frame = rendered_frame(&app, 150, 40);
+        let row = frame
+            .lines()
+            .find(|l| l.contains("AUTO ON"))
+            .expect("header must show AUTO ON");
+        assert!(
+            !row.contains("AUTO ON ("),
+            "default scope must not suffix the header: {row:?}"
+        );
+        app.settings.auto_resolve_categories = vec![AutoResolveKind::CiFailed];
+        let frame = rendered_frame(&app, 150, 40);
+        assert!(
+            frame.contains("AUTO ON (CI Failed)"),
+            "narrowed scope must be signalled in the header:\n{frame}"
+        );
+        app.settings.auto_resolve_categories = vec![];
+        let frame = rendered_frame(&app, 150, 40);
+        assert!(
+            frame.contains("AUTO ON (none)"),
+            "empty scope must read as (none) in the header:\n{frame}"
+        );
+        app.settings.auto_resolve_enabled = false;
+        let frame = rendered_frame(&app, 150, 40);
+        assert!(
+            frame.contains("AUTO OFF") && !frame.contains("AUTO ON (none)"),
+            "OFF header unchanged:\n{frame}"
+        );
+    }
+
+    #[test]
+    fn settings_scope_rows_visible_at_80x24_and_reachable_at_tiny() {
+        let mut app = App::new(PathBuf::from("."));
+        app.tab = Tab::Settings;
+        app.settings.auto_resolve_categories = vec![AutoResolveKind::CiFailed];
+        let frame = rendered_frame(&app, 80, 24);
+        // At 80x24 the block is height-adaptive: rows 0-7 show at
+        // selection 0; the backend row (9) is asserted after
+        // selecting it below (the list scrolls to the selection).
+        for label in [
+            "Auto-resolve workers",
+            "Auto-resolve: Needs Attention",
+            "Auto-resolve: CI Failed",
+            "Auto-resolve: Changes Requested",
+            "Auto-resolve: Conflicted",
+        ] {
+            assert!(
+                frame.contains(label),
+                "settings row {label:?} missing at 80x24:\n{frame}"
+            );
+        }
+        // Only the dispatchable kinds are offered: no Waiting /
+        // Ready / Unusual CI scope rows.
+        assert!(!frame.contains("Auto-resolve: Waiting"));
+        assert!(!frame.contains("Auto-resolve: Unusual"));
+        // Last row still reachable at tiny sizes via list offset.
+        app.settings_selected = 9;
+        for (w, h) in [(40u16, 10u16), (24, 8)] {
+            let frame = rendered_frame(&app, w, h);
+            assert_eq!(
+                frame.lines().count(),
+                h as usize,
+                "tiny {w}x{h} must render"
+            );
+        }
+        // And the backend row itself renders with the selection there.
+        let frame = rendered_frame(&app, 80, 24);
+        assert!(
+            frame.contains("Worker backend"),
+            "backend row must stay visible with all scope rows:\n{frame}"
+        );
+    }
+
+    #[test]
+    fn details_names_out_of_scope_wait_and_line_count_stays_in_sync() {
+        // #43: with AUTO on and this PR out of scope, Details says so
+        // (one logical line, so detail_line_count stays in sync).
+        let mut app = App::new(PathBuf::from("."));
+        let pr = actionable_pr(); // CI failure on current head
+        app.prs = vec![pr.clone()];
+        app.evaluations.insert(42, evaluate(&pr, "me"));
+        app.trackers
+            .insert(42, crate::tracking::engine::TrackerState::new(42));
+        app.settings.auto_resolve_enabled = true;
+        app.settings.auto_resolve_categories = vec![AutoResolveKind::Conflicted];
+        app.detail_expanded = true;
+        app.detail_scroll = 10_000;
+        let frame = rendered_frame(&app, 80, 24);
+        assert!(
+            frame.contains("Auto-resolve: scope Conflicted — this PR waits"),
+            "out-of-scope wait must be named in Details:\n{frame}"
+        );
+        // In scope (CI Failed): no such line.
+        app.settings.auto_resolve_categories = vec![AutoResolveKind::CiFailed];
+        let frame = rendered_frame(&app, 80, 24);
+        assert!(
+            !frame.contains("this PR waits"),
+            "in-scope PR must not show the scope wait:\n{frame}"
+        );
+        // Line-count sync: enabling the scope line adds exactly one.
+        app.settings.auto_resolve_categories = vec![AutoResolveKind::Conflicted];
+        let scoped = detail_line_count(&app);
+        app.settings.auto_resolve_categories = vec![AutoResolveKind::CiFailed];
+        assert_eq!(
+            detail_line_count(&app),
+            scoped - 1,
+            "scope line must be exactly one logical line at any width"
+        );
+        // Non-actionable PR: no scope line — it waits for other reasons
+        // regardless of scope, and `r` would refuse too.
+        let clean = crate::domain::test_support::base_pr();
+        app.prs = vec![clean.clone()];
+        app.evaluations.insert(clean.number, evaluate(&clean, "me"));
+        app.trackers.insert(
+            clean.number,
+            crate::tracking::engine::TrackerState::new(clean.number),
+        );
+        app.settings.auto_resolve_categories = vec![AutoResolveKind::Conflicted];
+        let clean_lines = detail_line_count(&app);
+        let frame = rendered_frame(&app, 80, 24);
+        assert!(
+            !frame.contains("this PR waits"),
+            "non-actionable PR must not show the scope wait:\n{frame}"
+        );
+        // And switching the scope (or AUTO) adds no line for it either.
+        app.settings.auto_resolve_categories = vec![];
+        assert_eq!(detail_line_count(&app), clean_lines);
     }
 
     #[test]
