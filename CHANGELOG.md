@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-29
+
+### Added
+
+- Auto-resolve can now be scoped by PR kind (#43): the four Settings
+  rows under the master AUTO switch (all on by default) choose which
+  kinds may dispatch automatically — Needs Attention (any actionable
+  reason, including a lone review thread), CI Failed, Changes
+  Requested (current-head only), and Conflicted. With AUTO on, only
+  PRs matching at least one enabled kind auto-dispatch; the header
+  shows a narrowed scope (e.g. `AUTO ON (CI Failed)`) and
+  out-of-scope PRs wait with a category stop reason in Details/Logs.
+  Narrowing the scope drops queued automatic workers for now
+  ineligible PRs at revalidation without counting a round, running
+  workers finish, manual `r` ignores the scope, and toggling touches
+  no round budgets, suppression, or episode/settlement bookkeeping.
+
 ### Changed
 
 - `x` is now the only In Progress cancel key: the undocumented `c`
@@ -15,6 +32,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cancelling a worker or dropping a queued PR (#41). `x` also now
   gives status feedback in the shutting-down, preparing, help, and
   fatal-error states instead of dropping silently.
+- Worker prompt finalised (#42): the one-pass scope suffix is
+  shorter and carries no Prloom internal bookkeeping wording
+  (rounds, budgets, episodes, settlement, dispatch), and the round
+  suffix is dropped from the worker job title and the fallback
+  commit message. No change to dispatch, categories, round
+  counting, or the worker timeout.
+- Updated locked dependencies to the latest releases.
 
 ## [0.1.2] - 2026-12-23
 
@@ -202,7 +226,8 @@ First public release.
 - Split, batched GitHub GraphQL polling resilient to gateway flakes;
   degraded rows are display-only and never dispatched.
 
-[Unreleased]: https://github.com/LWWZH/prloom/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/LWWZH/prloom/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/LWWZH/prloom/releases/tag/v0.1.3
 [0.1.2]: https://github.com/LWWZH/prloom/releases/tag/v0.1.2
 [0.1.1]: https://github.com/LWWZH/prloom/releases/tag/v0.1.1
 [0.1.0]: https://github.com/LWWZH/prloom/releases/tag/v0.1.0
