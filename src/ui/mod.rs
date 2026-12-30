@@ -852,7 +852,7 @@ fn footer(app: &App, snap: &TopChrome, compact: bool) -> Paragraph<'static> {
     .block(styled_block(""))
 }
 
-const FILTERS: [Filter; 9] = [
+const FILTERS: [Filter; 10] = [
     Filter::AllPRs,
     Filter::NeedsAttention,
     Filter::ChangesRequested,
@@ -862,6 +862,7 @@ const FILTERS: [Filter; 9] = [
     Filter::Waiting,
     Filter::ReadyForReview,
     Filter::ReadyToMerge,
+    Filter::Exhausted,
 ];
 
 fn filter_label(f: Filter, narrow: bool) -> &'static str {
@@ -878,13 +879,14 @@ fn filter_label(f: Filter, narrow: bool) -> &'static str {
         Filter::Waiting => "Wait",
         Filter::ReadyForReview => "Review",
         Filter::ReadyToMerge => "Merge",
+        Filter::Exhausted => "Exhausted",
     }
 }
 
 fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
     // Chip counts first: narrow (short labels) is chosen by whether
     // the wide-label row actually fits this width, not a fixed
-    // cutoff — the wide row needs ~160 cols with 1-digit counts and
+    // cutoff — the wide row needs ~175 cols with 1-digit counts and
     // more as counts gain digits, so widths below that switch to the
     // short labels packed onto as many rows as they need.
     let counts: Vec<usize> = FILTERS
@@ -911,7 +913,7 @@ fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
     // Build the chip spans first and pack them onto rows by measured
     // width, so the chip area can grow to the packed row count: with
     // a fixed 2-row height, very narrow widths (< ~51 cols) wrapped
-    // the nine short labels (~102 cols) onto a third row that was
+    // the ten short labels (~118 cols) onto a third row that was
     // never rendered. Packing manually (instead of Paragraph wrap)
     // makes the row count exact. Details pane height is proportional
     // to the body with a guaranteed list minimum.
@@ -2364,7 +2366,7 @@ Tabs: 1 Dashboard · 2 In Progress · 3 Logs · 4 Settings (←→ adjust in Set
 
 Dashboard: ↑↓/j/k select · PgUp/Dn page · Home/End first/last · Enter details (PgUp/Dn scrolls expanded Details)
            A toggle auto-resolve (global, persisted, default OFF; lowercase a also works on Dashboard) · f/F5 refresh · o open PR in browser (button in expanded Details) · u update PR with its base branch (button in expanded Details)
-           / search (number/title/branches) · Space/n/h/i/t/c/w/v/m select filter chip (re-press or Space = All PRs)
+           / search (number/title/branches) · Space/n/h/i/t/c/w/v/m/e select filter chip (re-press or Space = All PRs)
 In Progress: ↑↓ select running workers then queued PRs · PgUp/Dn page · x cancel selected (queued: that PR only, no round counted; running: counted, same-signature auto suppressed)
            Enter toggles compact/full worker output (always shows the latest lines).
            The Worktrees pane lists all Prloom worktrees: running / deleting / orphan / missing.
@@ -2404,7 +2406,8 @@ never change the scope.
 
 Rounds: auto budget default 3 per episode. First manual dispatch counts toward it;
 manual extras beyond the budget are counted separately and never restore it.
-Press R on the Dashboard (button in expanded Details) to reset the selected PR's
+The Exhausted chip (e) lists PRs whose auto budget is spent — press R to reset or r
+for a manual extra round. Press R on the Dashboard (button in expanded Details) to reset the selected PR's
 counters and same-signature suppression for the current episode; the next auto
 decision still passes every gate (fresh state, settlement, AUTO on/off).
 A round counts only once the selected worker CLI actually starts (Settings row 10). Same head SHA + same reasons
@@ -3042,6 +3045,10 @@ mod tests {
             "HELP_TEXT must document the round reset:\n{HELP_TEXT}"
         );
         assert!(
+            HELP_TEXT.contains("Exhausted chip (e) lists PRs whose auto budget is spent"),
+            "HELP_TEXT must document the Exhausted chip (#46):\n{HELP_TEXT}"
+        );
+        assert!(
             HELP_TEXT.contains("u update PR with its base branch"),
             "HELP_TEXT must document the update-with-base action:\n{HELP_TEXT}"
         );
@@ -3054,8 +3061,8 @@ mod tests {
             "HELP_TEXT must document skipped/neutral passing (#18):\n{HELP_TEXT}"
         );
         assert!(
-            HELP_TEXT.contains("Space/n/h/i/t/c/w/v/m select filter chip"),
-            "HELP_TEXT must document the single-select filter keys (#21):\n{HELP_TEXT}"
+            HELP_TEXT.contains("Space/n/h/i/t/c/w/v/m/e select filter chip"),
+            "HELP_TEXT must document the single-select filter keys (#21/#46):\n{HELP_TEXT}"
         );
         assert!(
             !HELP_TEXT.contains("1..8"),
@@ -3427,7 +3434,7 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_filter_chips_nine_in_order_wide_and_narrow() {
+    fn dashboard_filter_chips_ten_in_order_wide_and_narrow() {
         use crate::domain::test_support::{base_pr, check};
         let mut app = App::new(PathBuf::from("."));
         let failing = actionable_pr();
@@ -3451,10 +3458,11 @@ mod tests {
             app.evaluations.insert(pr.number, evaluate(pr, "me"));
         }
         app.prs = vec![failing, clean, unusual];
-        // Wide: exactly the nine chips in order, with predicate counts
+        // Wide: exactly the ten chips in order, with predicate counts
         // (All PRs = every PR; Needs/CI see the failing PR only;
         // Unusual CI/Waiting see the cancelled-check PR only;
-        // Ready to Merge sees the clean PR only).
+        // Ready to Merge sees the clean PR only; Exhausted sees none —
+        // no trackers in this fixture).
         let wide = rendered_frame(&app, 200, 24);
         let chips = [
             "[All PRs*:3]",
@@ -3466,6 +3474,7 @@ mod tests {
             "[Waiting:1]",
             "[Ready for Review:0]",
             "[Ready to Merge:1]",
+            "[Exhausted:0]",
         ];
         let mut last = 0;
         for chip in chips {
@@ -3475,8 +3484,8 @@ mod tests {
             assert!(at >= last, "chips must appear in order: {chip}:\n{wide}");
             last = at;
         }
-        // Mid widths (120): the wide row (~160 cols) does not fit, so
-        // short labels must be used — all nine chips stay visible
+        // Mid widths (120): the wide row (~175 cols) does not fit, so
+        // short labels must be used — all ten chips stay visible
         // instead of the last chips clipping off the 1-row chip area.
         let mid = rendered_frame(&app, 120, 24);
         for chip in [
@@ -3489,25 +3498,29 @@ mod tests {
             "[Wait:1]",
             "[Review:0]",
             "[Merge:1]",
+            "[Exhausted:0]",
         ] {
             assert!(
                 mid.contains(chip),
                 "120-col chip row must contain {chip}:\n{mid}"
             );
         }
-        // 150 cols was just-wide for eight chips; with nine it is now
-        // narrow (short labels), and 165 fits the wide row again.
-        let still_narrow = rendered_frame(&app, 150, 24);
+        // 165 cols was just-wide for nine chips; with ten (~175 cols
+        // at these counts) it is now narrow (short labels), and 180
+        // fits the wide row again.
+        let still_narrow = rendered_frame(&app, 165, 24);
         assert!(
-            still_narrow.contains("[Merge:1]") && !still_narrow.contains("[Ready to Merge:1]"),
-            "150-col chip row must use short labels:\n{still_narrow}"
+            still_narrow.contains("[Merge:1]")
+                && still_narrow.contains("[Exhausted:0]")
+                && !still_narrow.contains("[Ready to Merge:1]"),
+            "165-col chip row must use short labels:\n{still_narrow}"
         );
-        let just_wide = rendered_frame(&app, 165, 24);
+        let just_wide = rendered_frame(&app, 180, 24);
         assert!(
-            just_wide.contains("[Ready to Merge:1]"),
-            "165-col chip row must show the last wide chip:\n{just_wide}"
+            just_wide.contains("[Ready to Merge:1]") && just_wide.contains("[Exhausted:0]"),
+            "180-col chip row must show the last wide chips:\n{just_wide}"
         );
-        // Narrow 80x24: all nine short labels still render (two-row
+        // Narrow 80x24: all ten short labels still render (two-row
         // narrow layout) and the PR row keeps its status/checks columns.
         let narrow = rendered_frame(&app, 80, 24);
         for chip in [
@@ -3520,6 +3533,7 @@ mod tests {
             "[Wait:1]",
             "[Review:0]",
             "[Merge:1]",
+            "[Exhausted:0]",
         ] {
             assert!(
                 narrow.contains(chip),
@@ -3534,7 +3548,7 @@ mod tests {
             narrow.contains("Attention"),
             "status column must survive at 80x24:\n{narrow}"
         );
-        // Very narrow widths: the nine short labels (~102 cols) pack
+        // Very narrow widths: the ten short labels (~117 cols) pack
         // onto 3+ rows and the chip area grows to fit them instead of
         // clipping the trailing chips (review finding on #35).
         for w in [40u16, 30] {
@@ -3549,6 +3563,7 @@ mod tests {
                 "[Wait:1]",
                 "[Review:0]",
                 "[Merge:1]",
+                "[Exhausted:0]",
             ] {
                 assert!(
                     tiny.contains(chip),

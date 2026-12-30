@@ -389,6 +389,7 @@ limit automatic dispatch by kind — see "Auto-resolve toggle" above.)
 | `w` | Waiting |
 | `v` | Ready for Review |
 | `m` | Ready to Merge |
+| `e` | Exhausted |
 
 Two views are worth defining precisely:
 
@@ -405,6 +406,13 @@ Two views are worth defining precisely:
   **Changes Requested**
   shows only current-head decisions — an old-SHA decision is carry-over
   (*Waiting ReReview*), not actionable.
+- **Exhausted** means the PR's tracker is in the *Exhausted* phase — its
+  automatic round budget for the episode is spent, so AUTO will not
+  dispatch it again. Press `R` to reset its counters (see above) or `r`
+  for a manual extra round (still possible; manual extras do not restore
+  the auto budget). Phase-only: it does not require the PR to still be
+  actionable, so an exhausted PR can also appear under Needs Attention /
+  its category chip, or under Waiting.
 - **Ready for Review** means not a draft, not actionable, and awaiting
   review (`ReviewRequired`, a Request-Changes carry-over, or the
   WaitingReReview phase). **Ready to Merge** means not a draft, details

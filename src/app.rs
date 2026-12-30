@@ -31,6 +31,7 @@ pub enum Filter {
     Waiting,
     ReadyForReview,
     ReadyToMerge,
+    Exhausted,
 }
 
 /// The Dashboard filter whose predicate defines a persisted
@@ -58,6 +59,7 @@ impl Filter {
             Filter::Waiting => "Waiting",
             Filter::ReadyForReview => "Ready for Review",
             Filter::ReadyToMerge => "Ready to Merge",
+            Filter::Exhausted => "Exhausted",
         }
     }
 }
@@ -753,6 +755,15 @@ impl App {
                     && !ev.as_ref().map(|e| e.carry_over).unwrap_or(false)
                     && !tracker.map(|t| t.is_settling()).unwrap_or(false)
             }
+            // Prloom's own round budget (#46): the canonical phase
+            // `decide()` sets when the auto budget runs out (and
+            // `reset_rounds()` clears back to `Active`). Phase-only —
+            // no actionable/`details_ok`/draft gating, mirroring the
+            // `budget exhausted` row-label predicate; never derived
+            // from counters or the stop-reason string.
+            Filter::Exhausted => tracker
+                .map(|t| t.phase == Phase::Exhausted)
+                .unwrap_or(false),
         }
     }
 
@@ -3100,6 +3111,7 @@ impl App {
                     'w' => Some(Filter::Waiting),
                     'v' => Some(Filter::ReadyForReview),
                     'm' => Some(Filter::ReadyToMerge),
+                    'e' => Some(Filter::Exhausted),
                     _ => None,
                 };
                 if let Some(f) = f {
@@ -3697,6 +3709,76 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_filter_matches_phase_exhausted_only() {
+        use crate::domain::test_support::*;
+        let (mut app, _dir) = test_app();
+        let pr = base_pr();
+        // No tracker: never matches.
+        assert!(!app.filter_matches(Filter::Exhausted, &pr));
+        // Matches: tracker in Phase::Exhausted (existing helper).
+        app.trackers.insert(42, exhausted_tracker(42));
+        assert!(app.filter_matches(Filter::Exhausted, &pr));
+        // Does not match: every other phase — including an Active
+        // tracker merely at the round limit (phase-only predicate,
+        // #46 Q1: never derived from counters).
+        for phase in [
+            Phase::Active,
+            Phase::Settling,
+            Phase::WaitingReReview,
+            Phase::WaitingMerge,
+            Phase::Merged,
+            Phase::Closed,
+        ] {
+            let mut t = exhausted_tracker(42);
+            t.phase = phase;
+            app.trackers.insert(42, t);
+            assert!(
+                !app.filter_matches(Filter::Exhausted, &pr),
+                "{phase:?} must not match Exhausted"
+            );
+        }
+        // Does not match after reset_rounds(): Exhausted -> Active (#15).
+        let mut t = exhausted_tracker(42);
+        t.reset_rounds();
+        assert_eq!(t.phase, Phase::Active);
+        app.trackers.insert(42, t);
+        assert!(!app.filter_matches(Filter::Exhausted, &pr));
+        // Phase-only (#46 Q2/Q5): a non-actionable, details-degraded
+        // PR whose tracker is Exhausted still matches.
+        app.trackers.insert(42, exhausted_tracker(42));
+        let mut degraded = base_pr();
+        degraded.details_ok = false;
+        degraded.is_draft = true;
+        app.evaluations.insert(42, evaluate(&degraded, "me"));
+        assert!(app.filter_matches(Filter::Exhausted, &degraded));
+        // Overlaps are intended: exhausted + CI-failed actionable is
+        // also Needs Attention / CI Failed.
+        let mut failed = base_pr();
+        failed.checks.push(check(
+            "ci",
+            "aaa111",
+            CheckStatus::Completed,
+            Conclusion::Failure,
+        ));
+        app.evaluations.insert(42, evaluate(&failed, "me"));
+        assert!(app.filter_matches(Filter::Exhausted, &failed));
+        assert!(app.filter_matches(Filter::NeedsAttention, &failed));
+        assert!(app.filter_matches(Filter::CiFailed, &failed));
+        // Exhausted + pending is also Waiting.
+        let mut pending = base_pr();
+        pending.checks.push(check(
+            "ci",
+            "aaa111",
+            CheckStatus::InProgress,
+            Conclusion::Unknown,
+        ));
+        app.evaluations.insert(42, evaluate(&pending, "me"));
+        assert!(app.filter_matches(Filter::Exhausted, &pending));
+        assert!(app.filter_matches(Filter::Waiting, &pending));
+        assert!(!app.filter_matches(Filter::NeedsAttention, &pending));
+    }
+
+    #[test]
     fn unusual_ci_filter_matches_current_head_unusual_terminal_only() {
         use crate::domain::test_support::*;
         fn pr_with(checks: Vec<Check>) -> PullRequestSnapshot {
@@ -4014,6 +4096,7 @@ mod tests {
             ('w', Filter::Waiting),
             ('v', Filter::ReadyForReview),
             ('m', Filter::ReadyToMerge),
+            ('e', Filter::Exhausted),
         ] {
             app.selected = 5;
             app.detail_scroll = 7;
@@ -4041,6 +4124,11 @@ mod tests {
         // Space also returns to All PRs from Unusual CI.
         press_key(&mut app, KeyCode::Char('t')).await;
         assert_eq!(app.active_filter, Filter::UnusualCi);
+        press_key(&mut app, KeyCode::Char(' ')).await;
+        assert_eq!(app.active_filter, Filter::AllPRs);
+        // Space also returns to All PRs from Exhausted (#46).
+        press_key(&mut app, KeyCode::Char('e')).await;
+        assert_eq!(app.active_filter, Filter::Exhausted);
         press_key(&mut app, KeyCode::Char(' ')).await;
         assert_eq!(app.active_filter, Filter::AllPRs);
         // Removed Dashboard keys p/d/g: no-action status, filter unchanged.
@@ -4097,6 +4185,10 @@ mod tests {
         // `t` (Unusual CI) is likewise query text in search mode.
         press_key(&mut app, KeyCode::Char('t')).await;
         assert_eq!(app.search, "fixnt");
+        assert_eq!(app.active_filter, Filter::ReadyToMerge);
+        // `e` (Exhausted, #46) is likewise query text in search mode.
+        press_key(&mut app, KeyCode::Char('e')).await;
+        assert_eq!(app.search, "fixnte");
         assert_eq!(app.active_filter, Filter::ReadyToMerge);
     }
 
