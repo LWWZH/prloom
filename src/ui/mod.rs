@@ -1,4 +1,4 @@
-use crate::app::{App, Filter, PrepStage, SHUTDOWN_GRACE, WorktreeKind};
+use crate::app::{App, Filter, PrepStage, SHUTDOWN_GRACE, StatusKind, WorktreeKind};
 use crate::config::settings::AutoResolveKind;
 use crate::domain::*;
 use crate::logging::event::LogLevel;
@@ -258,12 +258,17 @@ pub fn draw(frame: &mut Frame, app: &App) {
         // message; the status bar is not drawn here, so surface it
         // in the fatal screen itself or the feedback is invisible.
         if let Some(msg) = &app.status_message {
-            let style = if msg.starts_with('⚠') {
-                Style::default()
+            // Colour from the typed kind, exactly as the status bar
+            // does; the message is folded in here because the fatal
+            // screen replaces the normal chrome wholesale.
+            let style = match app.status_kind {
+                StatusKind::Warning | StatusKind::AutoOff => Style::default()
                     .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+                StatusKind::AutoOn => Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+                StatusKind::Info => Style::default().fg(Color::Cyan),
             };
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(msg.clone(), style)));
@@ -304,9 +309,13 @@ pub fn draw(frame: &mut Frame, app: &App) {
         .constraints(constraints)
         .split(size);
 
-    frame.render_widget(header(app, compact), chunks[0]);
-    frame.render_widget(tab_bar(app), chunks[1]);
-    draw_status_bar(frame, app, chunks[2]);
+    // One derived snapshot for the whole top chrome: counts, the
+    // checking-deps suppression, and the AUTO/deps/refresh states
+    // are each computed once here instead of per-widget copies.
+    let chrome = top_chrome_snapshot(app);
+    frame.render_widget(header(&chrome, compact, chunks[0].width), chunks[0]);
+    frame.render_widget(tab_bar(&chrome, app), chunks[1]);
+    draw_status_bar(frame, app, &chrome, chunks[2]);
     let (body_idx, footer_idx) = if banner { (4, 5) } else { (3, 4) };
     if banner {
         draw_banner(frame, app, chunks[3], size.height < 30);
@@ -317,7 +326,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
         Tab::Logs => draw_logs(frame, app, chunks[body_idx]),
         Tab::Settings => draw_settings(frame, app, chunks[body_idx]),
     }
-    frame.render_widget(footer(app, footer_compact), chunks[footer_idx]);
+    frame.render_widget(footer(app, &chrome, footer_compact), chunks[footer_idx]);
 
     if app.help {
         draw_help(frame, app, size);
@@ -327,42 +336,298 @@ pub fn draw(frame: &mut Frame, app: &App) {
     }
 }
 
+/// Poll/refresh state for the header line, derived once in
+/// `top_chrome_snapshot`. Precedence mirrors the old `header()`
+/// logic: first-fetch > stale > refreshing > updated.
+#[derive(Debug, Clone)]
+enum RefreshState {
+    Fetching,
+    Refreshing,
+    Stale { last_ok: Option<String> },
+    Updated { at: Option<String> },
+}
+
+impl RefreshState {
+    fn text(&self) -> String {
+        match self {
+            RefreshState::Fetching => FETCHING_LABEL.to_string(),
+            RefreshState::Refreshing => "refreshing…".to_string(),
+            RefreshState::Stale { last_ok } => {
+                format!("STALE (last ok {})", last_ok.as_deref().unwrap_or("-"))
+            }
+            RefreshState::Updated { at } => {
+                format!("updated {}", at.as_deref().unwrap_or("-"))
+            }
+        }
+    }
+
+    fn style(&self) -> Style {
+        match self {
+            // Stale means auto-dispatch is paused: caution yellow.
+            RefreshState::Stale { .. } => Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+            RefreshState::Fetching | RefreshState::Refreshing => Style::default().fg(Color::Cyan),
+            RefreshState::Updated { .. } => Style::default(),
+        }
+    }
+}
+
+/// Selected-backend deps state for the header + Settings badge.
+/// `Checking` is the single suppression guard: while the initial
+/// probe runs, no false MISSING is shown anywhere in the chrome.
+#[derive(Debug, Clone)]
+enum DepsState {
+    Checking,
+    /// `summary` is the full `DepsStatus::summary` (pinned at wide
+    /// sizes); `short` names only the missing programs and is the
+    /// tier used under width pressure.
+    Missing {
+        summary: String,
+        short: String,
+    },
+    Ok {
+        summary: String,
+    },
+}
+
+impl DepsState {
+    fn is_missing(&self) -> bool {
+        matches!(self, DepsState::Missing { .. })
+    }
+}
+
+/// The top chrome's derived display state, computed once per frame
+/// in `draw()` and consumed by `header`, `tab_bar`,
+/// `draw_status_bar`, and `footer`. Pure rendering from `App`
+/// state — no IO here (the needs count still comes from
+/// `App::needs_attention_count()` over the listed PRs, #20).
+#[derive(Debug, Clone)]
+struct TopChrome {
+    repo: String,
+    me: String,
+    pr_count: usize,
+    needs: usize,
+    running: usize,
+    queued: usize,
+    concurrency: usize,
+    refresh: RefreshState,
+    auto_enabled: bool,
+    /// `auto_resolve_header_suffix()` verbatim (`""` = default scope).
+    auto_suffix: String,
+    deps: DepsState,
+    log_problems: usize,
+    stale: bool,
+}
+
+fn top_chrome_snapshot(app: &App) -> TopChrome {
+    let backend = app.settings.worker_backend;
+    let checking_deps =
+        app.init_in_flight && matches!(app.prep_snapshot().stage, PrepStage::CheckingDeps);
+    let deps = if checking_deps {
+        DepsState::Checking
+    } else if app.deps.required_present(backend) {
+        DepsState::Ok {
+            summary: app.deps.summary(backend),
+        }
+    } else {
+        let mut missing: Vec<String> = Vec::new();
+        if app.deps.git.is_none() {
+            missing.push("git".to_string());
+        }
+        if app.deps.gh.is_none() {
+            missing.push("gh".to_string());
+        }
+        if !app.deps.backend_present(backend) {
+            missing.push(format!("{} MISSING", backend.program()));
+        }
+        // `required_present` is false, so at least one entry exists;
+        // the fallback keeps the tier honest if that ever changes.
+        let short = if missing.is_empty() {
+            format!("{} MISSING", backend.program())
+        } else {
+            missing.join(", ")
+        };
+        DepsState::Missing {
+            summary: app.deps.summary(backend),
+            short,
+        }
+    };
+    let last_refresh = || app.last_refresh.map(|t| t.format("%H:%M:%S").to_string());
+    let refresh = if app.refresh_in_flight && app.last_refresh.is_none() {
+        RefreshState::Fetching
+    } else if app.stale {
+        RefreshState::Stale {
+            last_ok: last_refresh(),
+        }
+    } else if app.refresh_in_flight {
+        RefreshState::Refreshing
+    } else {
+        RefreshState::Updated { at: last_refresh() }
+    };
+    TopChrome {
+        repo: app
+            .repo
+            .as_ref()
+            .map(|r| r.repo.full())
+            .unwrap_or_else(|| "-".into()),
+        me: app.me.as_deref().unwrap_or("me").to_string(),
+        pr_count: app.prs.len(),
+        needs: app.needs_attention_count(),
+        running: app.workers.iter().filter(|w| w.status.is_running()).count(),
+        queued: app.queue.len(),
+        concurrency: app.settings.worker_concurrency,
+        refresh,
+        auto_enabled: app.settings.auto_resolve_enabled,
+        auto_suffix: app
+            .settings
+            .auto_resolve_header_suffix()
+            .unwrap_or_default(),
+        deps,
+        log_problems: app
+            .logs
+            .iter()
+            .filter(|e| !matches!(e.level, LogLevel::Info))
+            .count(),
+        stale: app.stale,
+    }
+}
+
+/// One header segment for `fit_line`: display text plus its
+/// width-pressure behaviour. `shed` ranks sheddability (higher
+/// sheds/truncates earlier; 0 is protected). A segment with `short`
+/// first falls back to that tier (its shed rank then drops so it is
+/// shed again only late); a `droppable` segment is removed once its
+/// short tier is used (or immediately without one).
+struct ChromeSeg {
+    text: String,
+    style: Style,
+    short: Option<String>,
+    droppable: bool,
+    shed: usize,
+}
+
+/// Fit `segs` (joined by `sep`) into `max` display columns by
+/// shedding/truncating low-priority segments — measured with
+/// `text_width()` via `truncate()`, never `len()`. Protected
+/// segments (AUTO state, needs count) keep their text unless the
+/// width cannot hold even them, in which case they truncate last.
+fn fit_line(segs: Vec<ChromeSeg>, sep: &str, max: usize) -> Line<'static> {
+    fn total(segs: &[ChromeSeg], sep_w: usize) -> usize {
+        let body: usize = segs.iter().map(|s| text_width(&s.text)).sum();
+        body + sep_w * segs.len().saturating_sub(1)
+    }
+    let sep_w = text_width(sep);
+    let mut segs = segs;
+    // Unified shedding loop: at each step apply the available
+    // action (drop > short tier > truncate) on the most-sheddable
+    // segment. Ranks make the long identity segment truncate
+    // before the needs/AUTO short tiers engage, while droppable
+    // bookkeeping (workers, PR count, deps-OK) sheds first of all.
+    // Every action strictly shrinks the total, so this terminates.
+    while total(&segs, sep_w) > max {
+        // (index, action priority) — drop=3, short=2, truncate=1.
+        let pick = segs
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let prio = if s.short.is_some() {
+                    2
+                } else if s.droppable {
+                    3
+                } else {
+                    1
+                };
+                (i, (s.shed, prio))
+            })
+            .max_by_key(|(_, key)| *key)
+            .map(|(i, _)| i);
+        let Some(i) = pick else { break };
+        if let Some(short) = segs[i].short.take() {
+            segs[i].text = short;
+            // Shedding further (drop/truncate) is now a late resort,
+            // below segments that have not shed at all yet.
+            segs[i].shed /= 4;
+        } else if segs[i].droppable {
+            segs.remove(i);
+        } else {
+            let overflow = total(&segs, sep_w) - max;
+            let w = text_width(&segs[i].text);
+            let budget = w.saturating_sub(overflow);
+            if budget == 0 {
+                segs.remove(i);
+            } else {
+                segs[i].text = truncate(&segs[i].text, budget);
+            }
+        }
+    }
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for (i, seg) in segs.into_iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw(sep.to_string()));
+        }
+        spans.push(Span::styled(seg.text, seg.style));
+    }
+    Line::from(spans)
+}
+
+/// AUTO header segment: full text carries the narrowed-scope
+/// suffix (#43) or `— MANUAL ONLY`; the short tier keeps just the
+/// state word under width pressure.
+fn auto_seg(snap: &TopChrome, shed: usize) -> ChromeSeg {
+    let (text, short) = if snap.auto_enabled {
+        (
+            format!("AUTO ON{}", snap.auto_suffix),
+            "AUTO ON".to_string(),
+        )
+    } else {
+        ("AUTO OFF — MANUAL ONLY".to_string(), "AUTO OFF".to_string())
+    };
+    let style = if snap.auto_enabled {
+        Style::default()
+            .fg(Color::Green)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD)
+    };
+    ChromeSeg {
+        text,
+        style,
+        short: Some(short),
+        droppable: false,
+        shed,
+    }
+}
+
 /// Dedicated 1-line status bar under the tab bar: confirms every
 /// action (queued/refused resolve, AUTO ON↔OFF transition, ignored
 /// keys) at full width so feedback is never clipped off the header
-/// line. ⚠ warnings are yellow/bold; AUTO transitions are
-/// green (→ ON) / yellow (→ OFF); other info is cyan. With no
-/// message it shows a quiet ready hint instead of a blank row.
-fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect) {
+/// line. Colour comes from the typed `StatusKind` set at the call
+/// site: warnings yellow/bold, AUTO transitions green (→ ON) /
+/// yellow (→ OFF), other info cyan. With no message it shows a
+/// quiet ready hint (auto state only — key hints live in the
+/// footer) instead of a blank row.
+fn draw_status_bar(frame: &mut Frame, app: &App, snap: &TopChrome, area: Rect) {
     let width = area.width as usize;
     let (text, style) = match &app.status_message {
-        Some(msg) if msg.starts_with('⚠') => (
-            msg.clone(),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Some(msg) if msg.starts_with("AUTO:") && msg.contains("→ ON") => (
-            msg.clone(),
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Some(msg) if msg.starts_with("AUTO:") && msg.contains("→ OFF") => (
-            msg.clone(),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Some(msg) => (msg.clone(), Style::default().fg(Color::Cyan)),
+        Some(msg) => {
+            let style = match app.status_kind {
+                StatusKind::Warning | StatusKind::AutoOff => Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+                StatusKind::AutoOn => Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+                StatusKind::Info => Style::default().fg(Color::Cyan),
+            };
+            (msg.clone(), style)
+        }
         None => (
             format!(
-                "Ready · auto {} (A toggles, a on Dashboard) · r resolve · f refresh · ? help",
-                if app.settings.auto_resolve_enabled {
-                    "ON"
-                } else {
-                    "OFF"
-                }
+                "Ready · auto {}",
+                if snap.auto_enabled { "ON" } else { "OFF" }
             ),
             Style::default().fg(Color::DarkGray),
         ),
@@ -373,123 +638,123 @@ fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-fn header(app: &App, compact: bool) -> Paragraph<'_> {
-    let repo = app
-        .repo
-        .as_ref()
-        .map(|r| r.repo.full())
-        .unwrap_or_else(|| "-".into());
-    let me = app.me.as_deref().unwrap_or("me");
-    let needs = app.needs_attention_count();
-    let refresh = if app.refresh_in_flight && app.last_refresh.is_none() {
-        FETCHING_LABEL.to_string()
-    } else if app.stale {
-        format!(
-            "STALE (last ok {})",
-            app.last_refresh
-                .map(|t| t.format("%H:%M:%S").to_string())
-                .unwrap_or_else(|| "-".into())
-        )
-    } else if app.refresh_in_flight {
-        "refreshing…".to_string()
+fn header(snap: &TopChrome, compact: bool, width: u16) -> Paragraph<'static> {
+    // Inner width excludes the block borders; segments are fitted
+    // into it by priority (see `fit_line`) instead of silently
+    // clipping whatever runs off the right edge.
+    let inner = width.saturating_sub(2) as usize;
+    let bold = Style::default().add_modifier(Modifier::BOLD);
+    // Needs-attention is the top triage signal: red-bold (matching
+    // the tab badge and PR-row labels) when any PR is actionable,
+    // neutral when none is.
+    let needs_style = if snap.needs > 0 {
+        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
     } else {
-        format!(
-            "updated {}",
-            app.last_refresh
-                .map(|t| t.format("%H:%M:%S").to_string())
-                .unwrap_or_else(|| "-".into())
-        )
+        Style::default()
     };
-    let running = app.workers.iter().filter(|w| w.status.is_running()).count();
-    let mut line1_spans: Vec<Span<'static>> = vec![
-        Span::styled(
-            format!("Prloom · {repo} · @{me} "),
-            Style::default().add_modifier(Modifier::BOLD),
+    let identity = ChromeSeg {
+        text: format!("Prloom · {} · @{}", snap.repo, snap.me),
+        style: bold,
+        short: None,
+        droppable: false,
+        // Truncates before needs/AUTO in phase 2, but never drops
+        // to a tier in phase 1.
+        shed: 50,
+    };
+    let prs_seg = ChromeSeg {
+        text: format!("{} PRs", snap.pr_count),
+        style: Style::default(),
+        short: None,
+        droppable: true,
+        shed: 90,
+    };
+    let needs_seg = ChromeSeg {
+        text: format!("{} need attention", snap.needs),
+        style: needs_style,
+        short: Some(format!("{} attention", snap.needs)),
+        droppable: false,
+        shed: 40,
+    };
+    let workers_seg = ChromeSeg {
+        text: format!(
+            "workers {}/{} · queue {}",
+            snap.running, snap.concurrency, snap.queued
         ),
-        Span::raw(format!(
-            "· {} PRs · {needs} need attention · workers {running}/{} · queue {}",
-            app.prs.len(),
-            app.settings.worker_concurrency,
-            app.queue.len()
-        )),
-    ];
-    let auto_span = if app.settings.auto_resolve_enabled {
-        // A narrowed scope (#43) is signalled inline, e.g.
-        // `AUTO ON (CI Failed)`; the full scope lives in Settings.
-        Span::styled(
-            format!(
-                "AUTO ON{}  ",
-                app.settings
-                    .auto_resolve_header_suffix()
-                    .unwrap_or_default()
-            ),
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-        )
-    } else {
-        Span::styled(
-            "AUTO OFF — MANUAL ONLY  ",
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        )
+        style: Style::default(),
+        short: None,
+        droppable: true,
+        shed: 100,
     };
     if compact {
         // Single header line: counts + AUTO state. Refresh/deps
         // detail lives in the banner, tab badges, and Settings.
-        line1_spans.push(Span::raw(" · "));
-        line1_spans.push(auto_span);
-        return Paragraph::new(Line::from(line1_spans)).block(styled_block(""));
+        let line = fit_line(
+            vec![
+                identity,
+                prs_seg,
+                needs_seg,
+                workers_seg,
+                auto_seg(snap, 30),
+            ],
+            " · ",
+            inner,
+        );
+        return Paragraph::new(line).block(styled_block(""));
     }
-    let line1 = Line::from(line1_spans);
-    let mut line2_spans = vec![Span::raw(format!("Refresh: {refresh}  ")), auto_span];
-    let checking_deps =
-        app.init_in_flight && matches!(app.prep_snapshot().stage, PrepStage::CheckingDeps);
-    if checking_deps {
-        // DepsStatus is still the all-None default; don't flash a
-        // false MISSING warning on the first frames.
-        line2_spans.push(Span::styled(
-            "Deps: checking… ",
-            Style::default().fg(Color::DarkGray),
-        ));
-    } else if !app.deps.required_present(app.settings.worker_backend) {
-        line2_spans.push(Span::styled(
-            format!(
-                "Deps: {} — see Logs/Settings ",
-                app.deps.summary(app.settings.worker_backend)
-            ),
-            Style::default().fg(Color::Yellow),
-        ));
-    } else {
-        line2_spans.push(Span::styled(
-            format!("Deps: {} ", app.deps.summary(app.settings.worker_backend)),
-            Style::default().fg(Color::DarkGray),
-        ));
-    }
-    Paragraph::new(vec![line1, Line::from(line2_spans)]).block(styled_block(""))
+    let line1 = fit_line(
+        vec![identity, prs_seg, needs_seg, workers_seg],
+        " · ",
+        inner,
+    );
+    let refresh_text = snap.refresh.text();
+    let refresh_seg = ChromeSeg {
+        text: format!("Refresh: {refresh_text}"),
+        style: snap.refresh.style(),
+        short: Some(refresh_text),
+        droppable: false,
+        shed: 45,
+    };
+    // Deps: quiet (dim) full summary when the selected backend is
+    // present — it sheds first under width pressure. When missing,
+    // yellow with the Logs/Settings pointer and a short tier
+    // naming only the missing programs.
+    let deps_seg = match &snap.deps {
+        DepsState::Checking => ChromeSeg {
+            text: "Deps: checking…".to_string(),
+            style: Style::default().fg(Color::DarkGray),
+            short: None,
+            droppable: true,
+            shed: 100,
+        },
+        DepsState::Missing { summary, short } => ChromeSeg {
+            text: format!("Deps: {summary} — see Logs/Settings"),
+            style: Style::default().fg(Color::Yellow),
+            short: Some(format!("Deps: {short} — see Logs/Settings")),
+            droppable: true,
+            shed: 80,
+        },
+        DepsState::Ok { summary } => ChromeSeg {
+            text: format!("Deps: {summary}"),
+            style: Style::default().fg(Color::DarkGray),
+            short: None,
+            droppable: true,
+            shed: 100,
+        },
+    };
+    let line2 = fit_line(vec![refresh_seg, auto_seg(snap, 30), deps_seg], "  ", inner);
+    Paragraph::new(vec![line1, line2]).block(styled_block(""))
 }
 
-fn tab_bar(app: &App) -> Paragraph<'_> {
+fn tab_bar(snap: &TopChrome, app: &App) -> Paragraph<'static> {
     let tabs = [Tab::Dashboard, Tab::InProgress, Tab::Logs, Tab::Settings];
-    let needs = app.needs_attention_count();
-    let log_problems = app
-        .logs
-        .iter()
-        .filter(|e| !matches!(e.level, LogLevel::Info))
-        .count();
-    let checking_deps =
-        app.init_in_flight && matches!(app.prep_snapshot().stage, PrepStage::CheckingDeps);
-    let deps_missing = !checking_deps && !app.deps.required_present(app.settings.worker_backend);
+    let needs = snap.needs;
+    let log_problems = snap.log_problems;
+    let deps_missing = snap.deps.is_missing();
     let mut spans = Vec::new();
     for (i, t) in tabs.iter().enumerate() {
         let active = *t == app.tab;
         let extra = match t {
-            Tab::InProgress => format!(
-                " ({}/{})",
-                app.workers.iter().filter(|w| w.status.is_running()).count(),
-                app.queue.len()
-            ),
+            Tab::InProgress => format!(" ({}/{})", snap.running, snap.queued),
             _ => String::new(),
         };
         let label = format!(" [{}] {}{extra} ", i + 1, t.label());
@@ -524,11 +789,18 @@ fn tab_bar(app: &App) -> Paragraph<'_> {
     Paragraph::new(Line::from(spans))
 }
 
-fn footer(app: &App, compact: bool) -> Paragraph<'_> {
-    let stale = if app.stale {
-        " STATE STALE — auto dispatch paused "
+fn footer(app: &App, snap: &TopChrome, compact: bool) -> Paragraph<'static> {
+    // Stale (auto-dispatch paused) is caution, styled yellow-bold
+    // as its own span from the snapshot's refresh state.
+    let stale: Vec<Span<'static>> = if snap.stale {
+        vec![Span::styled(
+            " STATE STALE — auto dispatch paused ",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )]
     } else {
-        ""
+        Vec::new()
     };
     let (keys, short_keys) = if app.search_active {
         (
@@ -556,16 +828,20 @@ fn footer(app: &App, compact: bool) -> Paragraph<'_> {
         }
     };
     if compact {
-        return Paragraph::new(Line::from(Span::styled(
-            format!("{short_keys}{stale}"),
+        let mut spans = vec![Span::styled(
+            short_keys.to_string(),
             Style::default().fg(Color::DarkGray),
-        )));
+        )];
+        spans.extend(stale);
+        return Paragraph::new(Line::from(spans));
     }
+    let mut line1_spans = vec![Span::styled(
+        keys.to_string(),
+        Style::default().fg(Color::DarkGray),
+    )];
+    line1_spans.extend(stale);
     Paragraph::new(vec![
-        Line::from(Span::styled(
-            format!("{keys}{stale}"),
-            Style::default().fg(Color::DarkGray),
-        )),
+        Line::from(line1_spans),
         Line::from(Span::raw(format!(
             "poll {}s · auto rounds ≤{} · settling timeout {}m",
             app.settings.poll_interval_seconds,
@@ -2096,6 +2372,8 @@ Logs: ↑↓ scroll · PgUp/Dn page · Home oldest · End newest (view pinned to
 Global: r resolve selected PR · A toggle auto-resolve (both work on every tab) · ?/Esc help (↑↓/PgUp/Dn scroll it) · C cleanup · q quit
 Status bar (under the tabs) confirms every action: AUTO ON↔OFF transitions, queued/refused
            resolves, and keys pressed while not ready. Info fades after ~10s; ⚠ warnings stick.
+           With nothing to confirm it shows `Ready · auto ON|OFF` (key hints live in the footer).
+           Header colours: needs-attention red, STALE refresh / AUTO OFF / missing deps yellow, AUTO ON green.
 Cleanup: C scans Prloom worktrees and asks y/n before removing orphans + stale registrations
          (running workers excluded; unfinished agent work in an orphan is lost).
 Quit: q or Ctrl+C stops workers first — running workers are cancelled (worker process tree
@@ -2238,7 +2516,10 @@ mod tests {
     #[test]
     fn status_bar_shows_transition_at_narrow_width() {
         let mut app = App::new(PathBuf::from("."));
-        app.status_message = Some("AUTO: ON → OFF — manual only (r still works)".into());
+        app.set_status(
+            StatusKind::AutoOff,
+            "AUTO: ON → OFF — manual only (r still works)",
+        );
         // Status row: header (3) + tab bar (1) => y = 4, no banner up.
         let row = rendered_row(&app, 40, 4);
         assert!(
@@ -2840,6 +3121,176 @@ mod tests {
             frame.contains("AUTO OFF") && !frame.contains("AUTO ON (none)"),
             "OFF header unchanged:\n{frame}"
         );
+    }
+
+    /// Style of the first cell of `needle` in the rendered frame:
+    /// `(fg, modifier)`. Header needles are ASCII/`·` only (both
+    /// single-width), so the char index equals the column.
+    fn style_of_text(app: &App, width: u16, height: u16, needle: &str) -> (Color, Modifier) {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        for y in 0..height {
+            let mut row = String::new();
+            for x in 0..width {
+                row.push_str(buffer[(x, y)].symbol());
+            }
+            if let Some(idx) = row.find(needle) {
+                let x = row[..idx].chars().count() as u16;
+                let cell = &buffer[(x, y)];
+                return (cell.fg, cell.modifier);
+            }
+        }
+        panic!("{needle:?} not rendered at {width}x{height}");
+    }
+
+    #[test]
+    fn header_hierarchy_styles_needs_stale_and_auto() {
+        // #45: the top triage signals are visually distinct from
+        // neutral bookkeeping — needs>0 red-bold (like the tab
+        // badge / PR rows), STALE yellow-bold, AUTO OFF yellow-bold
+        // (caution), AUTO ON green-bold.
+        let mut app = App::new(PathBuf::from("."));
+        app.prs = vec![actionable_pr()];
+        app.evaluations.insert(
+            42,
+            Evaluation {
+                reasons: vec![ActionableReason::Conflict],
+                carry_over: false,
+            },
+        );
+        app.deps.git = Some("git 2.0".into());
+        app.deps.gh = Some("gh 2.0".into());
+        app.deps.opencode = Some("opencode 1.0".into());
+        app.stale = true;
+        app.last_refresh = Some(chrono::Utc::now());
+        let (fg, mods) = style_of_text(&app, 150, 40, "1 need attention");
+        assert_eq!(fg, Color::Red, "needs>0 must be red");
+        assert!(mods.contains(Modifier::BOLD), "needs>0 must be bold");
+        let (fg, mods) = style_of_text(&app, 150, 40, "STALE (last ok");
+        assert_eq!(fg, Color::Yellow, "stale refresh must be yellow");
+        assert!(mods.contains(Modifier::BOLD), "stale refresh must be bold");
+        let (fg, mods) = style_of_text(&app, 150, 40, "AUTO OFF");
+        assert_eq!(fg, Color::Yellow, "AUTO OFF is caution yellow");
+        assert!(mods.contains(Modifier::BOLD), "AUTO OFF must be bold");
+        app.settings.auto_resolve_enabled = true;
+        let (fg, mods) = style_of_text(&app, 150, 40, "AUTO ON");
+        assert_eq!(fg, Color::Green, "AUTO ON must be green");
+        assert!(mods.contains(Modifier::BOLD), "AUTO ON must be bold");
+        // Zero needs stays neutral — no red anywhere in the count.
+        let bare = App::new(PathBuf::from("."));
+        let (fg, _) = style_of_text(&bare, 150, 40, "0 need attention");
+        assert_ne!(fg, Color::Red, "zero needs must not render red");
+    }
+
+    #[test]
+    fn header_truncation_keeps_auto_at_intermediate_width() {
+        // #45: between the compact cutoff (100) and 150 cols, a long
+        // repo + fully narrowed scope + long deps versions must not
+        // silently clip AUTO/deps off the right edge. Priority:
+        // deps-OK sheds first; missing deps falls to its short tier
+        // naming the missing program — AUTO (+ suffix) survives both.
+        fn long_header_app(backend_missing: bool) -> App {
+            let mut app = App::new(PathBuf::from("."));
+            app.repo = Some(crate::git::repository::RepoDiscovery {
+                root: PathBuf::from("."),
+                remote_name: "origin".into(),
+                remote_url: String::new(),
+                repo: RepositoryId::new(
+                    "github.com",
+                    "a-very-long-owner-name-for-truncation",
+                    "a-very-long-repository-name",
+                ),
+            });
+            app.deps.git = Some("git version 2.50.0.windows.1".into());
+            app.deps.gh = Some("gh version 2.65.0".into());
+            if !backend_missing {
+                app.deps.opencode = Some("opencode 1.2.3".into());
+            }
+            app.settings.auto_resolve_enabled = true;
+            app.settings.auto_resolve_categories = vec![
+                AutoResolveKind::CiFailed,
+                AutoResolveKind::ChangesRequested,
+                AutoResolveKind::Conflicted,
+            ];
+            app
+        }
+        let suffix = "AUTO ON (CI Failed, Changes Requested, Conflicted)";
+        // Deps OK: the dim summary is shed whole before AUTO's
+        // suffix is shortened.
+        let frame = rendered_frame(&long_header_app(false), 120, 40);
+        assert!(
+            frame.contains(suffix),
+            "AUTO + scope must survive at 120 cols:\n{frame}"
+        );
+        assert!(
+            !frame.contains("Deps:"),
+            "deps-OK segment sheds first at 120 cols:\n{frame}"
+        );
+        // Selected backend missing: short tier keeps the fact and
+        // the Logs/Settings pointer at 120 cols.
+        let frame = rendered_frame(&long_header_app(true), 120, 40);
+        assert!(
+            frame.contains(suffix),
+            "AUTO + scope must survive missing-deps at 120 cols:\n{frame}"
+        );
+        assert!(
+            frame.contains("opencode MISSING") && frame.contains("see Logs/Settings"),
+            "missing-deps short tier must survive at 120 cols:\n{frame}"
+        );
+    }
+
+    #[test]
+    fn compact_header_keeps_auto_and_needs_at_tiny_sizes() {
+        // #45: in compact chrome the identity/counts segments yield
+        // before AUTO/needs, so both survive in the header itself
+        // at 80x24 even with a long repo name.
+        let mut app = App::new(PathBuf::from("."));
+        app.repo = Some(crate::git::repository::RepoDiscovery {
+            root: PathBuf::from("."),
+            remote_name: "origin".into(),
+            remote_url: String::new(),
+            repo: RepositoryId::new(
+                "github.com",
+                "a-very-long-owner-name-for-truncation",
+                "a-very-long-repository-name",
+            ),
+        });
+        app.prs = vec![actionable_pr()];
+        app.evaluations.insert(
+            42,
+            Evaluation {
+                reasons: vec![ActionableReason::Conflict],
+                carry_over: false,
+            },
+        );
+        let frame = rendered_frame(&app, 80, 24);
+        assert!(
+            frame.contains("AUTO OFF") && frame.contains("need attention"),
+            "AUTO + needs must survive the compact header at 80x24:\n{frame}"
+        );
+        // At 40x10 / 24x8 the fixed layout constraints sum past the
+        // terminal height and ratatui squeezes the header block to
+        // its borders (pre-existing; row budget is unchanged by
+        // #45), so the documented compact fallbacks carry the
+        // facts: the status-bar hint shows the AUTO state and the
+        // Dashboard tab badge shows the needs count.
+        for (w, h) in [(40u16, 10u16), (24, 8)] {
+            let frame = rendered_frame(&app, w, h);
+            assert_eq!(frame.lines().count(), h as usize, "tiny {w}x{h} renders");
+            assert!(
+                frame.contains("auto OFF"),
+                "AUTO fallback (status hint) must survive at {w}x{h}:\n{frame}"
+            );
+            // Which row survives the squeeze varies (tab bar at
+            // 40x10, filter chips at 24x8); either fallback pins
+            // the needs count.
+            assert!(
+                frame.contains("!1") || frame.contains("Needs:1"),
+                "needs fallback (tab badge / filter chip) must survive at {w}x{h}:\n{frame}"
+            );
+        }
     }
 
     #[test]
@@ -4027,7 +4478,10 @@ mod tests {
             frame.contains("Press `r` to retry detection"),
             "fatal screen missing instructions:\n{frame}"
         );
-        app.status_message = Some("unavailable — repository error (r retry · q quit)".into());
+        app.set_status(
+            StatusKind::Info,
+            "unavailable — repository error (r retry · q quit)",
+        );
         let frame = rendered_frame(&app, 80, 24);
         assert!(
             frame.contains("unavailable — repository error (r retry · q quit)"),

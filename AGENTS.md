@@ -84,8 +84,10 @@ schema/rust-version notes); process details in `CONTRIBUTING.md`.
   fatal error, where `r` = retry discovery and `A`/`a`/`R`/`f`/`o`/`u`/`x` answer unavailable →
   `C` → `?`/`q`/tabs → help → global `r`/`A` → tab handlers, where Dashboard-only `o`/`R`/`u`
   live); guards answer action
-  keys with `set_status` (⚠ persists, info expires after `STATUS_INFO_TTL`) instead of dropping
-  them, and in normal chrome feedback goes only in the status-bar row (`draw_status_bar`),
+  keys with `set_status` carrying an explicit `StatusKind` (Warning persists, Info/AutoOn/
+  AutoOff expire after `STATUS_INFO_TTL`; never sniff the kind from message prefixes, and
+  never assign `status_message` directly outside `set_status`/`expire_status_at`) instead of
+  dropping them, and in normal chrome feedback goes only in the status-bar row (`draw_status_bar`),
   never the header line (the fatal-error screen folds it into its own lines instead).
   New action keys must join `is_action_key` (`r`/`R`/`A`/`a`/`f`/`o`/`u`/`x`/F5) — the
   shutting_down/init_in_flight/help guards key off it — *and* be added to the fatal-error
@@ -293,9 +295,14 @@ schema/rust-version notes); process details in `CONTRIBUTING.md`.
   `h<30||w<100`, footer `h<30||w<140`, banner height `h<30` only; non-compact header needs
   **4 rows** (3 clipped line 2: Refresh/AUTO/Deps); status-bar row always present in normal
   chrome (the fatal-error screen replaces it wholesale and folds the status message into its
-  own lines); PR rows drop columns by width so status/checks survive 80×24. The `checking_deps` guard is
-  duplicated in `header()`/`tab_bar()` to suppress false MISSING/badges while probing — keep
-  in sync. Scrolling: `PAGE_STEP=10` is a constant; `End` sentinels differ per pane
+  own lines); PR rows drop columns by width so status/checks survive 80×24. The top chrome
+  (`header()`/`tab_bar()`/`draw_status_bar()`/`footer()`) consumes one `TopChrome` snapshot
+  computed in `draw()` — the needs/running counts and the `checking_deps` suppression (no
+  false MISSING/badges while probing) have single definitions there; header lines are fitted
+  by segment priority in `fit_line` (deps-OK/workers/PR-count shed first, identity truncates,
+  AUTO/needs last) instead of clipping at the right edge. Palette: red = needs-attention,
+  yellow = caution (⚠/AUTO OFF/STALE/deps-missing), green = AUTO ON, cyan = transient info.
+  Scrolling: `PAGE_STEP=10` is a constant; `End` sentinels differ per pane
   (10_000 help/details, `usize::MAX` In Progress — normalized by the tick's inline
   worker-selection clamp and by `selection_index()`, *not* by `clamp_scrolls()`, which only
   covers help/detail/log scroll, while Logs uses a `log_follow` bool instead — no sentinel:

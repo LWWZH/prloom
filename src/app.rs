@@ -161,7 +161,7 @@ struct PrepOutcome {
     client: Option<Arc<GithubClient>>,
     me: Option<String>,
     fatal_error: Option<String>,
-    status_message: Option<String>,
+    status: Option<(String, StatusKind)>,
     logs: Vec<LogEntry>,
 }
 
@@ -174,8 +174,26 @@ enum PrepMsg {
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 
 /// How long an info status-bar message stays before it expires.
-/// Warnings (⚠-prefixed) never expire; they stick until replaced.
+/// Warning messages never expire; they stick until replaced.
 pub const STATUS_INFO_TTL: Duration = Duration::from_secs(10);
+
+/// Classification of the status-bar message, set explicitly at the
+/// `set_status` call sites. It alone decides persistence
+/// (`expire_status_at`: warnings stick, everything else expires
+/// after `STATUS_INFO_TTL`) and colour (`draw_status_bar`) — the
+/// message text is never sniffed for prefixes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StatusKind {
+    /// Plain confirmation/progress: cyan, expires after the TTL.
+    #[default]
+    Info,
+    /// ⚠-prefixed problem: yellow-bold, persists until replaced.
+    Warning,
+    /// AUTO flipped ON: green-bold, expires after the TTL.
+    AutoOn,
+    /// AUTO flipped OFF: yellow-bold, expires after the TTL.
+    AutoOff,
+}
 
 /// Rows jumped by PgUp/PgDn in every list-like pane. A constant (not
 /// the viewport height) keeps key handling free of draw-loop state.
@@ -349,12 +367,13 @@ pub struct App {
     pub stale: bool,
     pub refresh_error: Option<String>,
     pub status_message: Option<String>,
+    /// Typed classification of `status_message` (see `StatusKind`):
+    /// decides expiry and colour. Meaningful only while
+    /// `status_message` is `Some`; reset to `Info` when cleared.
+    pub status_kind: StatusKind,
     /// When `status_message` was set (for info expiry; see
     /// `set_status`/`expire_status_at`).
     status_set_at: Option<std::time::Instant>,
-    /// The message `status_set_at` refers to. Lets legacy direct
-    /// `status_message = …` assignments be stamped on first sight.
-    status_stamped_for: Option<String>,
     pub selected: usize,
     /// First visible Dashboard list row, persisted across frames so
     /// Ratatui keeps the viewport stable while the cursor moves
@@ -476,8 +495,8 @@ impl App {
             stale: false,
             refresh_error: None,
             status_message: None,
+            status_kind: StatusKind::Info,
             status_set_at: None,
-            status_stamped_for: None,
             selected: 0,
             pr_list_offset: Cell::new(0),
             active_filter: Filter::AllPRs,
@@ -607,35 +626,30 @@ impl App {
         }
     }
 
-    /// Set the status-bar message and stamp it for expiry. Prefer
-    /// this over assigning `status_message` directly; direct
-    /// assignments are still stamped on first sight by
-    /// `expire_status_at`.
-    fn set_status(&mut self, msg: impl Into<String>) {
-        let msg = msg.into();
+    /// Set the status-bar message with its typed kind and stamp it
+    /// for expiry. This is the only way production code sets the
+    /// status (grep-verifiable: no direct `status_message = …`
+    /// assignments remain); kind and text always change together.
+    pub(crate) fn set_status(&mut self, kind: StatusKind, msg: impl Into<String>) {
+        self.status_kind = kind;
         self.status_set_at = Some(std::time::Instant::now());
-        self.status_stamped_for = Some(msg.clone());
-        self.status_message = Some(msg);
+        self.status_message = Some(msg.into());
     }
 
     fn expire_status(&mut self) {
         self.expire_status_at(std::time::Instant::now());
     }
 
-    /// Clear info statuses older than `STATUS_INFO_TTL`. ⚠ warnings
-    /// persist until replaced.
+    /// Clear non-warning statuses older than `STATUS_INFO_TTL`.
+    /// Warnings persist until replaced; AUTO transitions expire like
+    /// info.
     fn expire_status_at(&mut self, now: std::time::Instant) {
-        let Some(msg) = self.status_message.clone() else {
+        if self.status_message.is_none() {
             self.status_set_at = None;
-            self.status_stamped_for = None;
-            return;
-        };
-        if self.status_stamped_for.as_deref() != Some(msg.as_str()) {
-            self.status_stamped_for = Some(msg);
-            self.status_set_at = Some(now);
+            self.status_kind = StatusKind::Info;
             return;
         }
-        if msg.starts_with('⚠') {
+        if self.status_kind == StatusKind::Warning {
             return;
         }
         if let Some(at) = self.status_set_at
@@ -643,7 +657,7 @@ impl App {
         {
             self.status_message = None;
             self.status_set_at = None;
-            self.status_stamped_for = None;
+            self.status_kind = StatusKind::Info;
         }
     }
 
@@ -1024,7 +1038,10 @@ impl App {
                 client: scratch.client.clone(),
                 me: scratch.me.clone(),
                 fatal_error: scratch.fatal_error.clone(),
-                status_message: scratch.status_message.clone(),
+                status: scratch
+                    .status_message
+                    .clone()
+                    .map(|m| (m, scratch.status_kind)),
                 logs: scratch.logs.iter().cloned().collect(),
             };
             let _ = tx.send(PrepMsg::Done(Box::new(outcome)));
@@ -1055,8 +1072,8 @@ impl App {
         self.client = out.client;
         self.me = out.me;
         self.fatal_error = out.fatal_error;
-        if let Some(msg) = out.status_message {
-            self.set_status(msg);
+        if let Some((msg, kind)) = out.status {
+            self.set_status(kind, msg);
         }
         for entry in out.logs {
             self.push_log(entry.level, entry.pr, entry.message);
@@ -1097,7 +1114,7 @@ impl App {
             // Discovery may already have set a more specific status
             // (state-file error, gh auth failure); don't overwrite it.
             if self.status_message.is_none() {
-                self.status_message = Some("⚠ dependency missing — see Logs".into());
+                self.set_status(StatusKind::Warning, "⚠ dependency missing — see Logs");
             }
         }
         self.set_prep_stage(PrepStage::Ready);
@@ -1249,7 +1266,7 @@ impl App {
                             None,
                             format!("state load failed ({e}); starting with defaults"),
                         );
-                        self.status_message = Some("⚠ state file error — see Logs".into());
+                        self.set_status(StatusKind::Warning, "⚠ state file error — see Logs");
                     }
                 }
                 self.client = Some(Arc::new(GithubClient::new(self.runner.clone(), repo_id)));
@@ -1266,7 +1283,7 @@ impl App {
                                 None,
                                 format!("gh authentication problem: {e} (run `gh auth login`)"),
                             );
-                            self.status_message = Some("⚠ gh auth failed — see Logs".into());
+                            self.set_status(StatusKind::Warning, "⚠ gh auth failed — see Logs");
                         }
                     }
                 }
@@ -1371,7 +1388,7 @@ impl App {
         }
         if self.worktree_scan_in_flight {
             if for_cleanup {
-                self.status_message = Some("worktree scan already running…".into());
+                self.set_status(StatusKind::Info, "worktree scan already running…");
             }
             return;
         }
@@ -1417,7 +1434,7 @@ impl App {
         match msg {
             WorktreeScanMsg::Failed(e) => {
                 self.log_error(None, format!("worktree scan failed: {e}"));
-                self.status_message = Some("⚠ worktree scan failed — see Logs".into());
+                self.set_status(StatusKind::Warning, "⚠ worktree scan failed — see Logs");
             }
             WorktreeScanMsg::Done(out) => {
                 self.disk_worktrees = out.disk;
@@ -1443,7 +1460,7 @@ impl App {
                 if out.for_cleanup && !self.shutting_down {
                     let cands = self.cleanup_candidates();
                     if cands.is_empty() {
-                        self.status_message = Some("no orphan worktrees to clean".into());
+                        self.set_status(StatusKind::Info, "no orphan worktrees to clean");
                         self.log_info(None, "cleanup: no orphan Prloom worktrees found");
                     } else {
                         self.log_info(
@@ -1467,7 +1484,7 @@ impl App {
     /// running set so a worker can never be swept up.
     fn spawn_cleanup(&mut self, tx: &mpsc::UnboundedSender<CleanupMsg>) {
         if self.cleanup_in_flight {
-            self.status_message = Some("cleanup already running…".into());
+            self.set_status(StatusKind::Info, "cleanup already running…");
             return;
         }
         let Some(repo_root) = self.repo.as_ref().map(|r| r.root.clone()) else {
@@ -1484,8 +1501,10 @@ impl App {
             .filter(|p| !running.contains(p) && !self.pending_deletes.contains(p))
             .collect();
         if candidates.is_empty() {
-            self.status_message =
-                Some("nothing to clean (running/pending worktrees excluded)".into());
+            self.set_status(
+                StatusKind::Info,
+                "nothing to clean (running/pending worktrees excluded)",
+            );
             return;
         }
         let total = candidates.len();
@@ -1493,7 +1512,7 @@ impl App {
         let runner = self.runner.clone();
         let tx = tx.clone();
         self.cleanup_in_flight = true;
-        self.status_message = Some(format!("cleaning {total} worktree(s)…"));
+        self.set_status(StatusKind::Info, format!("cleaning {total} worktree(s)…"));
         tokio::spawn(async move {
             let mut deleted = 0usize;
             let mut pruned = 0usize;
@@ -1556,7 +1575,7 @@ impl App {
         } else {
             self.log_info(None, summary.clone());
         }
-        self.status_message = Some(summary);
+        self.set_status(StatusKind::Info, summary);
         // Refresh the pane snapshot so removed rows disappear.
         self.spawn_worktree_scan(worktree_tx, false);
     }
@@ -1578,7 +1597,7 @@ impl App {
                     None,
                     format!("GitHub refresh failed (state stale, dispatch paused): {e}"),
                 );
-                self.status_message = Some("⚠ GitHub refresh failed — state stale".into());
+                self.set_status(StatusKind::Warning, "⚠ GitHub refresh failed — state stale");
             }
             Ok(prs) => {
                 self.stale = false;
@@ -1745,16 +1764,22 @@ impl App {
                     msg.pr_number
                 ),
             );
-            self.set_status(format!("PR #{} not started — shutting down", msg.pr_number));
+            self.set_status(
+                StatusKind::Info,
+                format!("PR #{} not started — shutting down", msg.pr_number),
+            );
             return;
         }
         let snapshot = match msg.result {
             Err(e) => {
                 self.log_warn(Some(msg.pr_number), format!("queue start cancelled for PR #{}: targeted refresh failed ({e}); not counted", msg.pr_number));
-                self.set_status(format!(
-                    "⚠ PR #{} revalidation failed — not started (see Logs)",
-                    msg.pr_number
-                ));
+                self.set_status(
+                    StatusKind::Warning,
+                    format!(
+                        "⚠ PR #{} revalidation failed — not started (see Logs)",
+                        msg.pr_number
+                    ),
+                );
                 return;
             }
             Ok(s) => s,
@@ -1794,11 +1819,14 @@ impl App {
             match decide(tracker, &snapshot, &ev, &ctx, msg.source) {
                 Decision::Dispatch => {
                     self.start_worker(snapshot.clone(), ev, msg.source, worker_tx);
-                    self.set_status(format!(
-                        "PR #{} worker starting ({})",
-                        snapshot.number,
-                        msg.source.label()
-                    ));
+                    self.set_status(
+                        StatusKind::Info,
+                        format!(
+                            "PR #{} worker starting ({})",
+                            snapshot.number,
+                            msg.source.label()
+                        ),
+                    );
                 }
                 Decision::Wait(why) => {
                     self.log_info(
@@ -1808,7 +1836,10 @@ impl App {
                             msg.pr_number
                         ),
                     );
-                    self.set_status(format!("PR #{} not started: {why}", msg.pr_number));
+                    self.set_status(
+                        StatusKind::Info,
+                        format!("PR #{} not started: {why}", msg.pr_number),
+                    );
                 }
             }
         } else {
@@ -1819,10 +1850,10 @@ impl App {
                     msg.pr_number
                 ),
             );
-            self.set_status(format!(
-                "PR #{} no longer open — not started",
-                msg.pr_number
-            ));
+            self.set_status(
+                StatusKind::Info,
+                format!("PR #{} no longer open — not started", msg.pr_number),
+            );
             self.prs.retain(|p| p.number != snapshot.number);
             // Drop the evaluation too, or the badge outlives the PR.
             self.evaluations.remove(&snapshot.number);
@@ -2018,7 +2049,10 @@ impl App {
                         remote_sha.as_deref().unwrap_or("-")
                     ),
                 );
-                self.status_message = Some(format!("PR #{pr_number}: {}", outcome.stop_reason()));
+                self.set_status(
+                    StatusKind::Info,
+                    format!("PR #{pr_number}: {}", outcome.stop_reason()),
+                );
                 self.save_state();
             }
             WorkerEvent::WorktreeDeleted { path, error } => {
@@ -2058,15 +2092,21 @@ impl App {
 
     fn manual_resolve(&mut self, reval_tx: &mpsc::UnboundedSender<RevalMsg>) {
         let Some(pr) = self.selected_pr().cloned() else {
-            self.set_status("No PR selected");
+            self.set_status(StatusKind::Info, "No PR selected");
             return;
         };
         if self.client.is_none() {
-            self.set_status("No GitHub client (repository/deps problem) — see Logs");
+            self.set_status(
+                StatusKind::Info,
+                "No GitHub client (repository/deps problem) — see Logs",
+            );
             return;
         }
         if self.stale || self.last_refresh.is_none() {
-            self.set_status("Refresh first (f) — stale state never dispatches");
+            self.set_status(
+                StatusKind::Info,
+                "Refresh first (f) — stale state never dispatches",
+            );
             self.log_warn(
                 Some(pr.number),
                 "manual resolve refused: stale state".to_string(),
@@ -2095,11 +2135,14 @@ impl App {
         match decide(tracker, &pr, &ev, &ctx, DispatchSource::Manual) {
             Decision::Dispatch => {
                 self.enqueue(pr.number, DispatchSource::Manual, ev);
-                self.set_status(format!("PR #{} queued (manual) — revalidating…", pr.number));
+                self.set_status(
+                    StatusKind::Info,
+                    format!("PR #{} queued (manual) — revalidating…", pr.number),
+                );
                 self.spawn_revalidations(reval_tx);
             }
             Decision::Wait(why) => {
-                self.set_status(format!("PR #{}: {why}", pr.number));
+                self.set_status(StatusKind::Info, format!("PR #{}: {why}", pr.number));
                 self.log_warn(
                     Some(pr.number),
                     format!("manual resolve refused for PR #{}: {why}", pr.number),
@@ -2124,7 +2167,7 @@ impl App {
         // `open_selected_pr`): the feedback paths mutate `self`.
         let Some(pr) = self.selected_pr().cloned() else {
             self.log_warn(None, "round reset refused: no PR selected");
-            self.set_status("⚠ No PR selected — nothing to reset");
+            self.set_status(StatusKind::Warning, "⚠ No PR selected — nothing to reset");
             return;
         };
         let number = pr.number;
@@ -2138,9 +2181,10 @@ impl App {
                 Some(number),
                 format!("round reset refused for PR #{number}: PR is merged/closed"),
             );
-            self.set_status(format!(
-                "⚠ PR #{number} is merged/closed — nothing to reset"
-            ));
+            self.set_status(
+                StatusKind::Warning,
+                format!("⚠ PR #{number} is merged/closed — nothing to reset"),
+            );
             return;
         }
         let Some(existing) = self.trackers.get(&number) else {
@@ -2150,9 +2194,10 @@ impl App {
                     "round reset refused for PR #{number}: no tracker (nothing dispatched yet)"
                 ),
             );
-            self.set_status(format!(
-                "⚠ PR #{number} has no tracker yet — nothing to reset"
-            ));
+            self.set_status(
+                StatusKind::Warning,
+                format!("⚠ PR #{number} has no tracker yet — nothing to reset"),
+            );
             return;
         };
         // Copy the guard fields out so the mutable borrow below is the
@@ -2166,9 +2211,10 @@ impl App {
                     "round reset refused for PR #{number}: episode already ended (Waiting Merge)"
                 ),
             );
-            self.set_status(format!(
-                "⚠ PR #{number} is Waiting Merge (episode ended) — nothing to reset"
-            ));
+            self.set_status(
+                StatusKind::Warning,
+                format!("⚠ PR #{number} is Waiting Merge (episode ended) — nothing to reset"),
+            );
             return;
         }
         if self.has_active_worker(number) {
@@ -2178,9 +2224,10 @@ impl App {
                     "round reset refused for PR #{number}: worker running/queued — retry after its outcome"
                 ),
             );
-            self.set_status(format!(
-                "⚠ PR #{number} has a running/queued worker — reset after its outcome"
-            ));
+            self.set_status(
+                StatusKind::Warning,
+                format!("⚠ PR #{number} has a running/queued worker — reset after its outcome"),
+            );
             return;
         }
         // Existence was guarded above and nothing can remove the tracker
@@ -2192,9 +2239,10 @@ impl App {
                 Some(number),
                 format!("round reset refused for PR #{number}: tracker vanished"),
             );
-            self.set_status(format!(
-                "⚠ PR #{number} has no tracker yet — nothing to reset"
-            ));
+            self.set_status(
+                StatusKind::Warning,
+                format!("⚠ PR #{number} has no tracker yet — nothing to reset"),
+            );
             return;
         };
         tracker.reset_rounds();
@@ -2204,9 +2252,10 @@ impl App {
             Some(number),
             format!("round budget reset for PR #{number}: auto rounds 0/{limit}, manual extra 0"),
         );
-        self.set_status(format!(
-            "Round budget reset for PR #{number} — auto rounds 0/{limit}"
-        ));
+        self.set_status(
+            StatusKind::Info,
+            format!("Round budget reset for PR #{number} — auto rounds 0/{limit}"),
+        );
         // Same kick as AUTO toggled ON: refresh re-decides every PR
         // through the single gate (an exhausted PR is not queued, so
         // `spawn_revalidations` alone would be a no-op until the poll).
@@ -2216,7 +2265,7 @@ impl App {
 
     fn cancel_selected_worker(&mut self) {
         let Some(sel) = self.selection_index() else {
-            self.set_status("no running or queued worker to cancel");
+            self.set_status(StatusKind::Info, "no running or queued worker to cancel");
             return;
         };
         if sel < self.running_count() {
@@ -2228,7 +2277,7 @@ impl App {
                     wm.status = WorkerStatus::Cancelling;
                 }
                 self.log_warn(Some(prn), format!("cancelling worker {id} for PR #{prn} (running worker counts as a used round; same signature suppressed)"));
-                self.set_status(format!("cancelling {id}…"));
+                self.set_status(StatusKind::Info, format!("cancelling {id}…"));
             }
             return;
         }
@@ -2244,7 +2293,10 @@ impl App {
                     q.pr_number
                 ),
             );
-            self.set_status(format!("cancelled queued PR #{}", q.pr_number));
+            self.set_status(
+                StatusKind::Info,
+                format!("cancelled queued PR #{}", q.pr_number),
+            );
             let total = self.running_count() + self.queue.len();
             self.worker_selected = if total == 0 { 0 } else { sel.min(total - 1) };
         }
@@ -2302,10 +2354,13 @@ impl App {
                 w.status = WorkerStatus::Cancelling;
             }
         }
-        self.status_message = Some(format!(
-            "Shutting down: cancelling {} worker(s) (q again to force)",
-            running.len()
-        ));
+        self.set_status(
+            StatusKind::Info,
+            format!(
+                "Shutting down: cancelling {} worker(s) (q again to force)",
+                running.len()
+            ),
+        );
     }
 
     /// Flip the global auto-resolve switch. Running workers finish;
@@ -2328,14 +2383,20 @@ impl App {
                     self.settings.auto_resolve_scope_label()
                 ),
             );
-            self.set_status("AUTO: OFF → ON — automatic dispatch resumed");
+            self.set_status(
+                StatusKind::AutoOn,
+                "AUTO: OFF → ON — automatic dispatch resumed",
+            );
             self.spawn_refresh(refresh_tx);
         } else {
             self.log_info(
                 None,
                 "auto-resolve OFF: no new automatic dispatch; running workers finish, queued auto workers will be dropped at revalidation (not counted), manual r still works",
             );
-            self.set_status("AUTO: ON → OFF — manual only (r still works)");
+            self.set_status(
+                StatusKind::AutoOff,
+                "AUTO: ON → OFF — manual only (r still works)",
+            );
         }
         self.spawn_revalidations(reval_tx);
     }
@@ -2376,7 +2437,7 @@ impl App {
                 scope,
             ),
         );
-        self.set_status(format!("AUTO scope → {scope}"));
+        self.set_status(StatusKind::Info, format!("AUTO scope → {scope}"));
         if self.settings.auto_resolve_enabled {
             self.spawn_refresh(refresh_tx);
         }
@@ -2456,7 +2517,7 @@ impl App {
                 self.settings.worker_backend.program()
             ),
         );
-        self.set_status(format!(
+        self.set_status(StatusKind::Info, format!(
             "settings saved — concurrency {} · auto limit {} · poll {}s · settling {}m · backend {}",
             self.settings.worker_concurrency,
             self.settings.auto_round_limit,
@@ -2477,19 +2538,23 @@ impl App {
             .filter(|(_, url)| !url.trim().is_empty());
         let Some((number, url)) = selected else {
             self.log_warn(None, "open in browser: no PR selected");
-            self.set_status("⚠ No PR selected — nothing to open");
+            self.set_status(StatusKind::Warning, "⚠ No PR selected — nothing to open");
             return;
         };
         match (self.browser_opener)(&url) {
-            Ok(()) => self.set_status(format!("Opening PR #{number} in browser…")),
+            Ok(()) => self.set_status(
+                StatusKind::Info,
+                format!("Opening PR #{number} in browser…"),
+            ),
             Err(e) => {
                 self.log_error(
                     Some(number),
                     format!("failed to open PR #{number} in browser ({url}): {e}"),
                 );
-                self.set_status(format!(
-                    "⚠ Failed to open PR #{number} in browser — see Logs"
-                ));
+                self.set_status(
+                    StatusKind::Warning,
+                    format!("⚠ Failed to open PR #{number} in browser — see Logs"),
+                );
             }
         }
     }
@@ -2509,7 +2574,7 @@ impl App {
         // `open_selected_pr`): the feedback paths mutate `self`.
         let Some(pr) = self.selected_pr().cloned() else {
             self.log_warn(None, "update with base refused: no PR selected");
-            self.set_status("⚠ No PR selected — nothing to update");
+            self.set_status(StatusKind::Warning, "⚠ No PR selected — nothing to update");
             return;
         };
         let number = pr.number;
@@ -2518,9 +2583,10 @@ impl App {
                 Some(number),
                 format!("update with base refused for PR #{number}: PR is merged/closed"),
             );
-            self.set_status(format!(
-                "⚠ PR #{number} is merged/closed — nothing to update"
-            ));
+            self.set_status(
+                StatusKind::Warning,
+                format!("⚠ PR #{number} is merged/closed — nothing to update"),
+            );
             return;
         }
         if !pr.details_ok || pr.head_sha.is_empty() {
@@ -2530,9 +2596,10 @@ impl App {
                     "update with base refused for PR #{number}: details unavailable (display-only snapshot)"
                 ),
             );
-            self.set_status(format!(
-                "⚠ PR #{number} details unavailable (display-only) — refresh (f) first"
-            ));
+            self.set_status(
+                StatusKind::Warning,
+                format!("⚠ PR #{number} details unavailable (display-only) — refresh (f) first"),
+            );
             return;
         }
         if self.client.is_none() {
@@ -2540,7 +2607,10 @@ impl App {
                 Some(number),
                 format!("update with base refused for PR #{number}: no GitHub client"),
             );
-            self.set_status("⚠ No GitHub client (repository/deps problem) — update unavailable");
+            self.set_status(
+                StatusKind::Warning,
+                "⚠ No GitHub client (repository/deps problem) — update unavailable",
+            );
             return;
         }
         if self.has_active_worker(number) {
@@ -2550,9 +2620,10 @@ impl App {
                     "update with base refused for PR #{number}: worker running/queued — retry after its outcome"
                 ),
             );
-            self.set_status(format!(
-                "⚠ PR #{number} has a running/queued worker — update after its outcome"
-            ));
+            self.set_status(
+                StatusKind::Warning,
+                format!("⚠ PR #{number} has a running/queued worker — update after its outcome"),
+            );
             return;
         }
         if let Some(in_flight) = self.branch_update_in_flight {
@@ -2562,14 +2633,18 @@ impl App {
                     "update with base refused for PR #{number}: update already in flight for PR #{in_flight}"
                 ),
             );
-            self.set_status(format!(
-                "⚠ Already updating PR #{in_flight} with its base — wait for it to finish"
-            ));
+            self.set_status(
+                StatusKind::Warning,
+                format!("⚠ Already updating PR #{in_flight} with its base — wait for it to finish"),
+            );
             return;
         }
         let base_ref = pr.base_ref.clone();
         self.spawn_branch_update(number, base_ref.clone(), &pr.head_sha, tx);
-        self.set_status(format!("Updating PR #{number} with {base_ref}…"));
+        self.set_status(
+            StatusKind::Info,
+            format!("Updating PR #{number} with {base_ref}…"),
+        );
     }
 
     /// Spawn the short-lived `gh` update-branch call off the draw
@@ -2622,10 +2697,13 @@ impl App {
                         msg.number, msg.base_ref
                     ),
                 );
-                self.set_status(format!(
-                    "PR #{} updated with {} — refreshing…",
-                    msg.number, msg.base_ref
-                ));
+                self.set_status(
+                    StatusKind::Info,
+                    format!(
+                        "PR #{} updated with {} — refreshing…",
+                        msg.number, msg.base_ref
+                    ),
+                );
                 // Only a refresh: any dispatch for the new head must
                 // still pass every `decide()` gate on the normal
                 // refresh/revalidation paths.
@@ -2644,10 +2722,13 @@ impl App {
                 // width; Logs keep the full text above.
                 let summary =
                     ui::truncate(&e.split_whitespace().collect::<Vec<_>>().join(" "), 100);
-                self.set_status(format!(
-                    "⚠ PR #{} update with {} failed: {summary} — see Logs",
-                    msg.number, msg.base_ref
-                ));
+                self.set_status(
+                    StatusKind::Warning,
+                    format!(
+                        "⚠ PR #{} update with {} failed: {summary} — see Logs",
+                        msg.number, msg.base_ref
+                    ),
+                );
             }
         }
     }
@@ -2679,7 +2760,10 @@ impl App {
             if key.code == KeyCode::Char('q') {
                 self.request_quit();
             } else if is_action_key(key.code) {
-                self.set_status("shutting down — actions unavailable (q again to force)");
+                self.set_status(
+                    StatusKind::Info,
+                    "shutting down — actions unavailable (q again to force)",
+                );
             }
             return;
         }
@@ -2690,7 +2774,7 @@ impl App {
             if key.code == KeyCode::Char('q') {
                 self.request_quit();
             } else if is_action_key(key.code) {
-                self.set_status("not ready — still preparing… (q to quit)");
+                self.set_status(StatusKind::Info, "not ready — still preparing… (q to quit)");
             }
             return;
         }
@@ -2723,7 +2807,7 @@ impl App {
                 }
                 _ => {
                     self.show_cleanup_confirm = false;
-                    self.set_status("cleanup cancelled");
+                    self.set_status(StatusKind::Info, "cleanup cancelled");
                 }
             }
             return;
@@ -2732,7 +2816,7 @@ impl App {
             match key.code {
                 KeyCode::Char('q') => self.request_quit(),
                 KeyCode::Char('r') => {
-                    self.set_status("retrying repository detection…");
+                    self.set_status(StatusKind::Info, "retrying repository detection…");
                     self.spawn_prep(prep_tx);
                 }
                 KeyCode::Char('A')
@@ -2742,7 +2826,10 @@ impl App {
                 | KeyCode::Char('o')
                 | KeyCode::Char('u')
                 | KeyCode::Char('x') => {
-                    self.set_status("unavailable — repository error (r retry · q quit)");
+                    self.set_status(
+                        StatusKind::Info,
+                        "unavailable — repository error (r retry · q quit)",
+                    );
                 }
                 _ => {}
             }
@@ -2753,10 +2840,13 @@ impl App {
         if key.code == KeyCode::Char('C') {
             if self.repo.is_some() {
                 self.help = false;
-                self.set_status("scanning worktrees…");
+                self.set_status(StatusKind::Info, "scanning worktrees…");
                 self.spawn_worktree_scan(worktree_tx, true);
             } else {
-                self.set_status("cleanup unavailable: no repository loaded");
+                self.set_status(
+                    StatusKind::Info,
+                    "cleanup unavailable: no repository loaded",
+                );
             }
             return;
         }
@@ -2808,7 +2898,10 @@ impl App {
                 KeyCode::End => self.help_scroll = 10_000,
                 _ => {
                     if is_action_key(key.code) {
-                        self.set_status("help open — press ? to close, then retry");
+                        self.set_status(
+                            StatusKind::Info,
+                            "help open — press ? to close, then retry",
+                        );
                     }
                 }
             }
@@ -2852,7 +2945,10 @@ impl App {
                 KeyCode::Char('x') => self.cancel_selected_worker(),
                 _ => {
                     if let KeyCode::Char(c) = key.code {
-                        self.set_status(format!("key `{c}` has no action here — press ? for help"));
+                        self.set_status(
+                            StatusKind::Info,
+                            format!("key `{c}` has no action here — press ? for help"),
+                        );
                     }
                 }
             },
@@ -2875,7 +2971,10 @@ impl App {
                 }
                 _ => {
                     if let KeyCode::Char(c) = key.code {
-                        self.set_status(format!("key `{c}` has no action here — press ? for help"));
+                        self.set_status(
+                            StatusKind::Info,
+                            format!("key `{c}` has no action here — press ? for help"),
+                        );
                     }
                 }
             },
@@ -2896,7 +2995,10 @@ impl App {
                 }
                 _ => {
                     if let KeyCode::Char(c) = key.code {
-                        self.set_status(format!("key `{c}` has no action here — press ? for help"));
+                        self.set_status(
+                            StatusKind::Info,
+                            format!("key `{c}` has no action here — press ? for help"),
+                        );
                     }
                 }
             },
@@ -2968,7 +3070,7 @@ impl App {
             KeyCode::Char('a') => self.toggle_auto_resolve(reval_tx, refresh_tx),
             KeyCode::Char('f') | KeyCode::F(5) => {
                 self.spawn_refresh(refresh_tx);
-                self.set_status("refreshing…");
+                self.set_status(StatusKind::Info, "refreshing…");
             }
             KeyCode::Char('o') => self.open_selected_pr(),
             // `u` asks GitHub to merge the base into the selected
@@ -3010,9 +3112,10 @@ impl App {
                     self.pr_list_offset.set(0);
                     self.detail_scroll = 0;
                 } else {
-                    self.set_status(format!(
-                        "key `{c}` has no action on Dashboard — press ? for help"
-                    ));
+                    self.set_status(
+                        StatusKind::Info,
+                        format!("key `{c}` has no action on Dashboard — press ? for help"),
+                    );
                 }
             }
             _ => {}
@@ -5515,15 +5618,24 @@ mod tests {
     fn info_status_expires_but_warning_persists() {
         let (mut app, _dir) = test_app();
         let now = std::time::Instant::now();
-        app.set_status("refreshing…");
+        app.set_status(StatusKind::Info, "refreshing…");
         app.expire_status_at(now + STATUS_INFO_TTL + Duration::from_secs(1));
         assert_eq!(app.status_message, None);
-        app.set_status("⚠ GitHub refresh failed — state stale");
+        app.set_status(StatusKind::Warning, "⚠ GitHub refresh failed — state stale");
         app.expire_status_at(now + Duration::from_secs(3600));
         assert_eq!(
             app.status_message.as_deref(),
             Some("⚠ GitHub refresh failed — state stale")
         );
+        // AUTO transitions carry their own kind but expire like info
+        // (only warnings persist); the kind is not sniffed from text.
+        for kind in [StatusKind::AutoOn, StatusKind::AutoOff] {
+            app.set_status(kind, "AUTO: …");
+            assert_eq!(app.status_kind, kind);
+            app.expire_status_at(now + Duration::from_secs(7200));
+            assert_eq!(app.status_message, None, "{kind:?} must expire");
+            assert_eq!(app.status_kind, StatusKind::Info);
+        }
     }
 
     #[test]

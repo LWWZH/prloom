@@ -416,7 +416,12 @@ Two views are worth defining precisely:
 The status bar under the tab bar confirms every action — including
 auto-resolve transitions, queued or refused resolves (with the gate reason),
 worker starts, and keys pressed while the app is not ready. Informational
-messages fade after about 10 seconds; `⚠` warnings stick until replaced. Tab
+messages fade after about 10 seconds; `⚠` warnings stick until replaced. With no
+message the row shows `Ready · auto ON|OFF` (key hints live in the footer). The
+header colours the triage signals — needs-attention red, stale refresh / AUTO OFF /
+missing selected backend yellow, AUTO ON green — and at narrow widths sheds
+low-priority segments (deps summary, worker/queue and PR counts, then a long repo
+name) before ever clipping AUTO or the needs count. Tab
 badges surface problems without switching tabs (needs-attention count on
 Dashboard, warning/error count on Logs, `!` on Settings while a dependency
 is missing). The layout adapts to small terminals, including 80×24.
