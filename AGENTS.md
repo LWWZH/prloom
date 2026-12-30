@@ -249,9 +249,14 @@ schema/rust-version notes); process details in `CONTRIBUTING.md`.
   settle (see CI classification above).
 - **Worker prompt is contractually minimal + one-pass** (first line PR number + categories
   only, plus the static `ONE_PASS_SCOPE` suffix in `worker/prompt.rs`: fix in code, then
-  exit — no CI/review waiting, commenting, thread replies, or label/body edits; Prloom's
-  engine does the tracking and redispatches): never interpolate CI logs/review/GitHub text
-  into prompt or push targets (untrusted input). The suffix is advisory, so `executor.rs`
+  exit — no CI/review waiting, commenting, thread replies, or label/body edits, with one
+  narrow #44 carve-out: a worker whose fix addresses an open review thread commits first,
+  then silently resolves that thread itself (`resolveReviewThread` via `gh api graphql`)
+  and leaves unaddressed threads open; the instruction is conditional on reaching GitHub,
+  so network-off Codex (#10) cannot resolve and its threads stay open — Prloom itself never
+  resolves threads. Prloom's engine does the tracking and redispatches): never interpolate
+  CI logs/review/GitHub text into prompt or push targets (untrusted input). The suffix is
+  advisory, so `executor.rs`
   hard-kills any worker exceeding `WORKER_TIMEOUT` (60m) via the cancel path — outcome is
   still judged by remote head SHA (`CancelledAfterPush` settles normally).
 - **Push safety:** always PR head repo+ref via transport-preserving `push_url`

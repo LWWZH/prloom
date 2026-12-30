@@ -239,6 +239,13 @@ impl WorkerBackend {
             // for PR-repo content), and no
             // `--skip-git-repo-check` (the worktree is a git
             // repository). Spike outcomes recorded on #10.
+            // Per #44 the prompt tells a worker to resolve a review
+            // thread its fix addressed only when it can reach GitHub:
+            // Codex deliberately cannot (network off above), so its
+            // threads stay open for the next round or manual
+            // resolution instead of silently receiving an impossible
+            // instruction. Deliberately no network-access amendment
+            // for this (#10 stands).
             WorkerBackend::Codex => vec![
                 "exec".into(),
                 "--ephemeral".into(),
@@ -260,7 +267,11 @@ impl WorkerBackend {
             // tools could comment/merge/edit as `ONE_PASS_SCOPE`
             // forbids — for the run, and the `shell(git push)`
             // deny takes precedence over `--yolo` (Prloom's
-            // fallback push runs outside the agent). Deliberately
+            // fallback push runs outside the agent). Per #44 an
+            // addressed-thread resolve goes through shell
+            // `gh api graphql` (the accepted residual above); the
+            // built-in GitHub MCP stays disabled and no argv
+            // changes. Deliberately
             // no `--trust-folder` (PR-branch hooks, workspace MCP
             // servers, and plugins stay unloaded in ephemeral
             // worktrees, as with Codex's no-`--trust` in #10), no

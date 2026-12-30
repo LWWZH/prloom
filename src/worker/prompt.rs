@@ -9,13 +9,30 @@ use crate::domain::Evaluation;
 /// what the worker needs to fix, verify locally, and stop. The
 /// sole Prloom mention is functional: leftovers are committed and
 /// pushed by Prloom, so the worker need not push itself.
+///
+/// Per #44 the blanket "do not resolve threads" prohibition is
+/// narrowed to one carve-out: a worker whose fix addresses an open
+/// review thread commits the fix first, then resolves that thread
+/// itself (`resolveReviewThread` via `gh api graphql`), silently
+/// and without replying; threads its fix did not address stay
+/// open. The instruction is conditional on reaching GitHub so a
+/// network-off backend (Codex, #10) is never silently handed an
+/// impossible task — its threads simply stay open. The worker
+/// fetches thread IDs/content itself; nothing snapshot-derived is
+/// interpolated here. Commit-first is the ordering mitigation:
+/// resolution still precedes Prloom's fallback push, so a rejected
+/// push can leave a thread resolved without its fix landed (the
+/// documented residual; agent self-push remains out of contract).
 const ONE_PASS_SCOPE: &str = "\n\nOne pass only, in this worktree: investigate the listed \
 categories on the current PR head and fix them in code; verify locally (tests/build/lint) \
 as appropriate. When done — or if no fix is possible — stop and end your turn, leaving \
 changes committed or uncommitted; Prloom will commit and push any leftovers. Do not wait \
 for, watch, poll, or sleep on CI, reviews, mergeability, or PR state, and do not re-check \
 the PR afterwards. Code changes only — do not merge, approve, comment, reply to reviews, \
-resolve threads, or edit labels or the PR body.";
+or edit labels or the PR body. The one exception: if your fix addresses an open review \
+thread and you can reach GitHub, commit the fix first, then resolve that thread \
+(`resolveReviewThread` via `gh api graphql`); leave every thread your fix did not \
+address open. Resolve silently; do not reply first.";
 
 /// Minimal worker prompt (spec §10.6): first line is only the PR
 /// number and the actionable *categories*. No CI logs, review text
@@ -63,7 +80,21 @@ mod tests {
         assert!(p.contains("Do not wait for, watch, poll, or sleep on CI"));
         assert!(p.contains("do not re-check the PR afterwards"));
         assert!(p.contains("Code changes only"));
-        assert!(p.contains("do not merge, approve, comment, reply to reviews, resolve threads"));
+        assert!(p.contains(
+            "do not merge, approve, comment, reply to reviews, or edit labels or the PR body"
+        ));
+        // Per #44 the blanket "do not resolve threads" ban is narrowed
+        // to addressed threads only: commit first, resolve silently,
+        // leave unaddressed threads open — and only when GitHub is
+        // reachable, so network-off backends (Codex) are not silently
+        // handed an impossible instruction.
+        assert!(p.contains("if your fix addresses an open review thread"));
+        assert!(p.contains("and you can reach GitHub"));
+        assert!(p.contains("commit the fix first, then resolve that thread"));
+        assert!(p.contains("resolveReviewThread"));
+        assert!(p.contains("leave every thread your fix did not address open"));
+        assert!(p.contains("Resolve silently; do not reply first"));
+        assert!(!p.contains("resolve threads, or edit labels"));
         // No internal bookkeeping leaks into the prompt (#42): no
         // rounds, budgets, episodes, settlement, or dispatch
         // mechanics — the worker cannot act on any of it.

@@ -2134,8 +2134,11 @@ never auto-redispatches after no-change/crash/cancel.
 
 Worker prompt first line is minimal (`Resolve PR #N: <categories>`); a static scope block
 bounds the agent to one fix pass in its worktree — fix in code, then exit. It must not wait
-on CI/reviews/mergeability or touch PR comments, threads, labels, or body: Prloom tracks
-settlement itself and redispatches fresh rounds. A worker running over 60m is killed.
+on CI/reviews/mergeability, comment or reply, or edit labels or the PR body. The one
+exception: it resolves a review thread its fix addressed (silently, no reply, after
+committing the fix) and leaves every other thread open; a worker that cannot reach
+GitHub cannot resolve threads. Prloom tracks settlement itself and
+redispatches fresh rounds. A worker running over 60m is killed.
 Prloom never merges, approves, replies, or touches draft state, and never force-pushes or
 pushes to the base branch.";
 
@@ -2788,6 +2791,18 @@ mod tests {
         assert!(
             !HELP_TEXT.contains("Home newest") && !HELP_TEXT.contains("End oldest"),
             "HELP_TEXT must not keep the inverted Logs keys (#38):\n{HELP_TEXT}"
+        );
+        assert!(
+            HELP_TEXT.contains("resolves a review thread its fix addressed"),
+            "HELP_TEXT must document resolving addressed threads (#44):\n{HELP_TEXT}"
+        );
+        assert!(
+            HELP_TEXT.contains("leaves every other thread open"),
+            "HELP_TEXT must document leaving unaddressed threads open (#44):\n{HELP_TEXT}"
+        );
+        assert!(
+            HELP_TEXT.contains("cannot reach\nGitHub cannot resolve threads"),
+            "HELP_TEXT must document the unreachable-worker limitation (#44):\n{HELP_TEXT}"
         );
     }
 

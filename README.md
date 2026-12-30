@@ -253,13 +253,22 @@ budget) continues until the reviewer comments on the new head.
   inside the worktree. A static scope block then bounds the run: fix the
   listed categories in code, verify locally, and exit immediately. The
   worker must not wait on, watch, or poll
-  CI/reviews/mergeability, and must not comment, reply, resolve threads, or
-  edit labels/PR body — Prloom's tracking engine does the waiting and
+  CI/reviews/mergeability, and must not comment, reply, or edit
+  labels/PR body. One narrow exception: if its fix addresses an open
+  review thread, the worker commits the fix first and then resolves
+  that thread itself (`resolveReviewThread` via `gh api graphql`),
+  silently and without replying; threads its fix did not address
+  stay open. A backend that cannot reach GitHub from its sandbox
+  (Codex, whose agent network stays off) cannot resolve threads —
+  they remain open for a later round or manual resolution.
+  Prloom's tracking engine does the waiting and
   redispatches a fresh round if the new head settles actionable. As a backstop
   for an agent that ignores this (or is stuck), a worker running over 60
   minutes is killed; work it already pushed still settles normally.
 - **Non-goals.** Prloom never merges, approves, replies to reviews, or
-  changes draft state.
+  changes draft state, and never resolves review threads itself —
+  resolving a thread its fix addressed is the worker's action (see
+  above), and only for threads the fix actually addressed.
 
 ## Prerequisites
 
